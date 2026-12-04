@@ -45,6 +45,10 @@ const STATE_FILE = 'state.enc.json';
 const BACKUP_DIR = 'backups';
 const BACKUP_KEEP = 14;
 const KEY_SALT = 'synergy-state-v1';
+const DIAG_DIR = 'diagnostics';
+const DIAG_FILE = path.join(DIAG_DIR, 'last-failure.log');
+const DIAG_CHARS = 12000;          // kept per failure block
+const MAX_QUICK_FAILURES = 6;      // give up only after this many
 const startedAt = Date.now();
 
 let child = null;
@@ -64,6 +68,43 @@ function run(cmd, args, opts = {}) {
 function git(args) {
   const res = spawnSync('git', args, { encoding: 'utf8' });
   return { ok: res.status === 0, out: `${res.stdout || ''}${res.stderr || ''}`.trim() };
+}
+
+// ---------------------------------------------------------------------------
+// Crash diagnostics
+//
+// Actions logs are owner-only, so a failure used to be invisible to anyone
+// else. Every non-zero bot exit now appends the tail of the bot's output to
+// diagnostics/last-failure.log, which commitData() commits with the state.
+// ---------------------------------------------------------------------------
+let botTail = [];
+
+function noteBotLine(line) {
+  botTail.push(line);
+  if (botTail.length > 120) botTail.shift();
+}
+
+function writeDiagnostics(reason, code, signal, sliceMs) {
+  try {
+    fs.mkdirSync(DIAG_DIR, { recursive: true });
+    const block = [
+      `=== ${stamp()} ===`,
+      `reason:  ${reason}`,
+      `exit:    code=${code} signal=${signal}`,
+      `timing:  ${(sliceMs / 60000).toFixed(1)} min into slice, ${elapsedMin()} min into job`,
+      `run:     ${process.env.GITHUB_RUN_ID || '?'} (${process.env.GITHUB_SERVER_URL || ''}/${process.env.GITHUB_REPOSITORY || ''}/actions/runs/${process.env.GITHUB_RUN_ID || ''})`,
+      `sha:     ${process.env.GITHUB_SHA || '?'}`,
+      '--- last bot output ---',
+      botTail.join('\n').slice(-DIAG_CHARS) || '(no output captured)',
+      '',
+    ].join('\n');
+    fs.appendFileSync(DIAG_FILE, block + '\n');
+    const txt = fs.readFileSync(DIAG_FILE, 'utf8');
+    if (txt.length > 4 * DIAG_CHARS) fs.writeFileSync(DIAG_FILE, txt.slice(-4 * DIAG_CHARS));
+    console.log(`[${stamp()}] diagnostics appended -> ${DIAG_FILE}`);
+  } catch (e) {
+    console.log(`[${stamp()}] could not write diagnostics: ${e.message}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -171,13 +212,21 @@ async function checkVisibility() {
 }
 
 async function commitData() {
-  if (!saveState()) return;
+  const saved = saveState();
   await checkVisibility();
 
   git(['config', 'user.name', 'synergy-bot']);
   git(['config', 'user.email', 'actions@users.noreply.github.com']);
-  writeDailySnapshot();
-  git(['add', '-A', STATE_FILE, BACKUP_DIR]);
+  if (saved) writeDailySnapshot();
+
+  const paths = [STATE_FILE, BACKUP_DIR, DIAG_DIR].filter((p) => fs.existsSync(p));
+  if (!paths.length) {
+    console.log(`[${stamp()}] nothing to save yet`);
+    return;
+  }
+  // Pull first: a stale checkout makes the push below fail with a non-fast-forward.
+  git(['pull', '--rebase', '--autostash']);
+  git(['add', '-A', ...paths]);
 
   if (git(['diff', '--cached', '--quiet']).ok) {
     console.log(`[${stamp()}] no state changes to commit`);
@@ -205,8 +254,19 @@ function ensureDependencies() {
 function runBot(sliceMs) {
   return new Promise((resolve) => {
     const sliceStart = Date.now();
+    botTail = [];
+    let sliceEnding = false;   // set when WE asked the bot to stop
     console.log(`[${stamp()}] starting bot (slice ${sliceMs / 60000} min)`);
-    child = spawn(PY, ['-u', 'bot.py'], { stdio: 'inherit', env: process.env });
+    child = spawn(PY, ['-u', 'bot.py'], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+
+    // Relay to the job log and keep the tail for the crash report.
+    for (const [stream, out] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+      stream.on('data', (chunk) => {
+        const text = chunk.toString();
+        out.write(text);
+        for (const line of text.split('\n')) if (line.trim()) noteBotLine(line);
+      });
+    }
 
     let settled = false;
     const finish = () => {
@@ -219,6 +279,7 @@ function runBot(sliceMs) {
 
     const timer = setTimeout(() => {
       if (!child) return;
+      sliceEnding = true;
       console.log(`[${stamp()}] slice done — SIGTERM so the bot flushes its state`);
       try { child.kill('SIGTERM'); } catch { /* ignore */ }
       setTimeout(() => { if (child) { try { child.kill('SIGKILL'); } catch { /* ignore */ } } }, 30000);
@@ -226,10 +287,18 @@ function runBot(sliceMs) {
 
     child.on('exit', (code, signal) => {
       console.log(`[${stamp()}] bot exited code=${code} signal=${signal}`);
+      if (!stopping && !sliceEnding && code !== 0) {
+        console.error('--- last bot output ---');
+        console.error(botTail.slice(-25).join('\n') || '(none)');
+        writeDiagnostics('bot exited non-zero', code, signal, sliceMs);
+      } else if (sliceEnding && signal === 'SIGKILL') {
+        writeDiagnostics('bot ignored SIGTERM for 30s and was SIGKILLed', code, signal, sliceMs);
+      }
       finish();
     });
     child.on('error', (e) => {
       console.error(`[${stamp()}] could not start bot: ${e.message}`);
+      writeDiagnostics(`spawn failed: ${e.message}`, null, null, sliceMs);
       finish();
     });
   });
@@ -267,15 +336,27 @@ process.on('SIGINT', () => shutdown('SIGINT'));
     if (stopping) break;
 
     quickFailures = duration < 45000 ? quickFailures + 1 : 0;
-    if (quickFailures >= 3) {
+
+    if (quickFailures >= MAX_QUICK_FAILURES) {
       console.error('');
-      console.error('Bot exited immediately 3 times. Likely causes:');
-      console.error('  * DISCORD_TOKEN wrong or reset');
-      console.error('  * Message Content Intent disabled in the Developer Portal');
-      console.error('  * discord.py failed to install');
+      console.error(`Bot exited immediately ${quickFailures} times — giving up this run.`);
+      console.error('Likely causes: token reset, Message Content Intent off, discord.py broken.');
+      console.error(`Last output is in ${DIAG_FILE} (committed below).`);
       console.error('');
       await commitData();
       process.exit(1);
+    }
+
+    if (quickFailures > 0) {
+      const waitMs = Math.min(15000 * 2 ** (quickFailures - 1), 4 * 60000);
+      console.log(
+        `[${stamp()}] quick failure ${quickFailures}/${MAX_QUICK_FAILURES} — ` +
+        `backing off ${Math.round(waitMs / 1000)}s instead of killing the job`
+      );
+      await commitData();
+      if (Date.now() - startedAt >= MAX_RUNTIME_MS) break;
+      await new Promise((r) => setTimeout(r, waitMs));
+      continue;
     }
 
     await commitData();

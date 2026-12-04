@@ -37,7 +37,11 @@ for (const [k, v] of Object.entries(DEFAULTS)) {
   if (!process.env[k]) process.env[k] = v;
 }
 
-const MAX_RUNTIME_MS = 5 * 60 * 60 * 1000 + 45 * 60 * 1000; // 5h45m
+// GitHub kills a job at 360 min. Stop 5 min earlier so the final commit lands,
+// and let the workflow override it without touching this file.
+// Default 340 sat below the old 350-minute job timeout; the proposed workflow
+// sets MAX_RUNTIME_MINUTES=352 against a 360-minute timeout.
+const MAX_RUNTIME_MS = Math.max(5, Number(process.env.MAX_RUNTIME_MINUTES || 340)) * 60 * 1000;
 const SLICE_MS = 20 * 60 * 1000;
 const VENV = '.venv';
 const PY = path.join(VENV, 'bin', 'python');
@@ -109,6 +113,53 @@ function writeDiagnostics(reason, code, signal, sliceMs) {
     console.log(`[${stamp()}] diagnostics appended -> ${DIAG_FILE}`);
   } catch (e) {
     console.log(`[${stamp()}] could not write diagnostics: ${e.message}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Overlap guard
+//
+// Queued runs (concurrency: cancel-in-progress: false) start the instant the
+// previous job ends — which is what keeps the bot online. The price is that a
+// manual dispatch or a concurrency change could start a second copy. Two bots on
+// one token answer every command twice, so before connecting we ask Actions
+// whether another run of this workflow is already live and stand down if so.
+// ---------------------------------------------------------------------------
+async function findLiveRun() {
+  const repo = process.env.GITHUB_REPOSITORY;
+  const token = process.env.GITHUB_TOKEN;
+  const me = process.env.GITHUB_RUN_ID;
+  const workflow = process.env.GITHUB_WORKFLOW_REF || 'presence.yml';
+  if (!repo || !token || !me) {
+    console.log(`[${stamp()}] overlap guard: no GITHUB_TOKEN/RUN_ID — running without it`);
+    return null;
+  }
+  try {
+    const name = workflow.split('/').pop();
+    const url = `https://api.github.com/repos/${repo}/actions/workflows/${name}/runs?status=in_progress&per_page=20`;
+    const res = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'synergy-bot',
+      },
+    });
+    if (!res.ok) {
+      console.log(`[${stamp()}] overlap guard: HTTP ${res.status} — running anyway`);
+      return null;
+    }
+    const data = await res.json();
+    const others = (data.workflow_runs || []).filter((r) => String(r.id) !== String(me));
+    if (!others.length) {
+      console.log(`[${stamp()}] overlap guard: no other live run`);
+      return null;
+    }
+    const other = others[0];
+    console.log(`[${stamp()}] overlap guard: run ${other.id} is already live (${other.status})`);
+    return other;
+  } catch (e) {
+    console.log(`[${stamp()}] overlap guard: ${e.message} — running anyway`);
+    return null;
   }
 }
 
@@ -419,14 +470,31 @@ process.on('SIGINT', () => shutdown('SIGINT'));
   }
 
   loadState();
+
+  const liveRun = await findLiveRun();
+  if (liveRun) {
+    console.log(
+      `[${stamp()}] standing down: run ${liveRun.id} already holds the bot. ` +
+      'This job exits 0 so the queued run takes over instead of double-answering.'
+    );
+    botState = 'stopped';
+    writeHeartbeat();
+    process.exit(0);
+  }
+
   startHeartbeat();
 
   while (!stopping && Date.now() - startedAt < MAX_RUNTIME_MS) {
-    const duration = await runBot(SLICE_MS);
+    // Never start a slice that would outlive the job window.
+    const remaining = MAX_RUNTIME_MS - (Date.now() - startedAt);
+    if (remaining < 60000) break;
+    const sliceMs = Math.min(SLICE_MS, remaining);
+
+    const duration = await runBot(sliceMs);
     if (stopping) break;
 
     quickFailures = duration < 45000 ? quickFailures + 1 : 0;
-    if (duration >= SLICE_MS - 2000) slicesDone += 1;
+    if (duration >= sliceMs - 2000) slicesDone += 1;
 
     if (quickFailures >= MAX_QUICK_FAILURES) {
       console.error('');
@@ -454,7 +522,7 @@ process.on('SIGINT', () => shutdown('SIGINT'));
     if (Date.now() - startedAt >= MAX_RUNTIME_MS) break;
 
     // A crash inside the slice is an outage: come back as fast as Discord allows.
-    const diedMidSlice = duration < SLICE_MS - 2000;
+    const diedMidSlice = duration < sliceMs - 2000;
     const waitMs = diedMidSlice ? FAST_RESTART_MS : SLICE_RESTART_MS;
     if (diedMidSlice) {
       restartCount += 1;
@@ -462,7 +530,7 @@ process.on('SIGINT', () => shutdown('SIGINT'));
       writeHeartbeat();
       console.log(
         `[${stamp()}] bot died ${Math.round(duration / 1000)}s into a ` +
-        `${Math.round(SLICE_MS / 60000)}-minute slice — restarting in ${waitMs / 1000}s`
+        `${Math.round(sliceMs / 60000)}-minute slice — restarting in ${waitMs / 1000}s`
       );
     } else {
       console.log(`[${stamp()}] slice boundary — restarting in ${waitMs / 1000}s (${elapsedMin()}m elapsed)`);

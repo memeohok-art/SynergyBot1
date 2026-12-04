@@ -3578,7 +3578,7 @@ async def eco_tradecancel(ctx: commands.Context) -> None:
 # slash slots, and delegates to the real implementation in /market.
 
 
-@bot.hybrid_command(name="shop", description="Shortcut for the market shop")
+@bot.command(name="shop")
 async def shop_shortcut(ctx: commands.Context) -> None:
     """Shortcut for !market shop."""
     await eco_shop.callback(ctx)          # type: ignore[union-attr]
@@ -3590,7 +3590,7 @@ async def wallet_shortcut(ctx: commands.Context, member: Optional[discord.Member
     await eco_balance.callback(ctx, member)   # type: ignore[union-attr]
 
 
-@bot.hybrid_command(name="inv", description="Shortcut for your inventory")
+@bot.command(name="inv")
 async def inv_shortcut(ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
     """Shortcut for !market inventory."""
     await eco_inventory.callback(ctx, member)   # type: ignore[union-attr]
@@ -4611,6 +4611,7 @@ def _serialize() -> dict:
         "yt_current": YT_CURRENT,
         "msg_counts": MSG_COUNTS,
         "auction": AUCTION,
+        "spinwheel": SPINWHEEL,
         "trades": {tid: t for tid, t in TRADES.items() if time.time() < t.get("expires", 0)},
         "tickets": {
             str(t.channel_id): {
@@ -4849,6 +4850,31 @@ async def restore_state() -> None:
         TICKETS[ticket.channel_id] = ticket
         restored_tickets += 1
 
+    restored_wheels = 0
+    for gid, saved in (raw.get("spinwheel") or {}).items():
+        try:
+            entry = {"rewards": {}, "tokens": {}, "spins": {}}
+            for key, rows in (saved.get("rewards") or {}).items():
+                if key not in SPIN_BY_KEY or not isinstance(rows, list):
+                    continue
+                clean = []
+                for row in rows:
+                    if isinstance(row, dict) and str(row.get("name") or "").strip():
+                        clean.append({
+                            "name": str(row["name"])[:100],
+                            "url": str(row.get("url") or "")[:500],
+                            "by": int(row.get("by") or 0),
+                            "at": float(row.get("at") or 0.0),
+                        })
+                if clean:
+                    entry["rewards"][key] = clean
+            entry["tokens"] = {str(u): int(n) for u, n in (saved.get("tokens") or {}).items() if int(n) > 0}
+            entry["spins"] = {str(u): int(n) for u, n in (saved.get("spins") or {}).items() if int(n) > 0}
+            SPINWHEEL[str(gid)] = entry
+            restored_wheels += 1
+        except Exception:
+            continue
+
     active = [g for g in GIVEAWAYS.values() if not g.ended]
     print(
         f"Restored {restored_warnings} warning record(s), {restored_gw} giveaway(s) "
@@ -4866,7 +4892,7 @@ async def _resume_giveaway(gw: Giveaway) -> None:
     await _gw_timer(gw)
 
 
-@bot.hybrid_command(name="datainfo", aliases=["dbinfo"])
+@bot.command(name="datainfo", aliases=["dbinfo"])
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
 async def datainfo(ctx: commands.Context) -> None:
@@ -5134,6 +5160,377 @@ async def on_command_error(ctx: commands.Context, error: Exception) -> None:
 
 
 # ===========================================================================
+# 7f. SPIN THE WHEEL  (tokens, six rarities, admin-supplied rewards only)
+# ===========================================================================
+#
+# One token = one spin, and the token is burned before the wheel moves.
+# A rarity with no rewards simply drops out of the pool, so nothing is ever
+# won that an admin did not add. Legendary is locked until the player has
+# spun LEGENDARY_MIN_SPINS times. The result is only ever shown to the
+# spinner (ephemeral interaction reply, or a DM for the prefix version).
+
+SPINWHEEL: dict[str, dict] = {}   # guild_id -> {"rewards": {}, "tokens": {}, "spins": {}}
+
+LEGENDARY_MIN_SPINS = 20
+
+SPIN_RARITIES: list[dict] = [
+    {"key": "common",    "label": "Common",     "emoji": "⚪", "weight": 50, "color": 0x95A5A6, "min_spins": 0},
+    {"key": "rare",      "label": "Rare",       "emoji": "🔵", "weight": 25, "color": 0x3498DB, "min_spins": 0},
+    {"key": "superrare", "label": "Super Rare", "emoji": "🟣", "weight": 12, "color": 0x9B59B6, "min_spins": 0},
+    {"key": "epic",      "label": "Epic",       "emoji": "🟠", "weight": 7,  "color": 0xE67E22, "min_spins": 0},
+    {"key": "mythic",    "label": "Mythic",     "emoji": "🔴", "weight": 4,  "color": 0xE91E63, "min_spins": 0},
+    {"key": "legendary", "label": "Legendary",  "emoji": "🟡", "weight": 2,  "color": 0xFFD700,
+     "min_spins": LEGENDARY_MIN_SPINS},
+]
+SPIN_BY_KEY: dict[str, dict] = {r["key"]: r for r in SPIN_RARITIES}
+SPIN_ALIASES: dict[str, str] = {
+    "common": "common", "c": "common", "com": "common",
+    "rare": "rare", "r": "rare",
+    "superrare": "superrare", "super rare": "superrare", "super-rare": "superrare",
+    "sr": "superrare", "super": "superrare",
+    "epic": "epic", "e": "epic",
+    "mythic": "mythic", "m": "mythic", "mythical": "mythic",
+    "legendary": "legendary", "l": "legendary", "legend": "legendary", "leg": "legendary",
+}
+_SPIN_POINTERS = ["⬆️", "↗️", "➡️", "↘️", "⬇️", "↙️", "⬅️", "↖️"]
+
+
+def _wheel(guild_id: int) -> dict:
+    key = str(guild_id)
+    w = SPINWHEEL.get(key)
+    if w is None:
+        w = {"rewards": {}, "tokens": {}, "spins": {}}
+        SPINWHEEL[key] = w
+    w.setdefault("rewards", {})
+    w.setdefault("tokens", {})
+    w.setdefault("spins", {})
+    return w
+
+
+def _wheel_tokens(w: dict, user_id: int) -> int:
+    return int(w["tokens"].get(str(user_id), 0))
+
+
+def _wheel_spins(w: dict, user_id: int) -> int:
+    return int(w["spins"].get(str(user_id), 0))
+
+
+def _wheel_pool(w: dict, spins: int) -> list[tuple[dict, list[dict]]]:
+    """Rarities that are both unlocked for this player and stocked with rewards."""
+    pool: list[tuple[dict, list[dict]]] = []
+    for rarity in SPIN_RARITIES:
+        rows = w["rewards"].get(rarity["key"]) or []
+        if not rows:
+            continue
+        if spins < rarity["min_spins"]:
+            continue
+        pool.append((rarity, rows))
+    return pool
+
+
+def _wheel_pick(pool: list[tuple[dict, list[dict]]]) -> tuple[dict, dict]:
+    """Weighted rarity first (higher rarity = smaller weight), then a reward in it."""
+    total = sum(r["weight"] for r, _ in pool)
+    roll = random.uniform(0, total)
+    upto = 0.0
+    chosen = pool[-1]
+    for rarity, rows in pool:
+        upto += rarity["weight"]
+        if roll <= upto:
+            chosen = (rarity, rows)
+            break
+    rarity, rows = chosen
+    return rarity, random.choice(rows)
+
+
+def _wheel_odds(pool: list[tuple[dict, list[dict]]]) -> str:
+    total = sum(r["weight"] for r, _ in pool) or 1
+    parts = []
+    for rarity, rows in pool:
+        pct = rarity["weight"] / total * 100
+        parts.append(f"{rarity['emoji']} **{rarity['label']}** {pct:.1f}% · {len(rows)} reward(s)")
+    return "\n".join(parts) or "—"
+
+
+def _wheel_frame(label: str, index: int) -> discord.Embed:
+    pointer = _SPIN_POINTERS[index % len(_SPIN_POINTERS)]
+    return info(
+        f"```\n        {pointer}\n   ┌───────────────┐\n   │   🎡  {label:<9}│\n   └───────────────┘\n```",
+        "🎡 Spinning…",
+    )
+
+
+async def _wheel_reply(ctx: commands.Context, embed: discord.Embed, *, ephemeral: bool = True) -> None:
+    """Ephemeral for slash, DM for prefix — a reward is never shown in public."""
+    if ctx.interaction is not None:
+        if ctx.interaction.response.is_done():
+            await ctx.interaction.followup.send(embed=embed, ephemeral=ephemeral)
+        else:
+            await ctx.interaction.response.send_message(embed=embed, ephemeral=ephemeral)
+        return
+    if not ephemeral:
+        await ctx.send(embed=embed)
+        return
+    try:
+        await ctx.author.send(embed=embed)
+        await ctx.send(embed=info("Sent to your DMs — spins are private."), delete_after=8)
+    except discord.Forbidden:
+        await ctx.send(
+            embed=err("I can't DM you. Turn on **Direct Messages** from server members, then try again."),
+            delete_after=10,
+        )
+
+
+@bot.hybrid_group(
+    name="spinwheel",
+    description="Spin the wheel for a reward (needs a spin token)",
+    invoke_without_command=True,
+)
+@commands.guild_only()
+async def spinwheel(ctx: commands.Context) -> None:
+    """Your tokens, spins and the current wheel odds."""
+    w = _wheel(ctx.guild.id)
+    uid = ctx.author.id
+    tokens = _wheel_tokens(w, uid)
+    spins = _wheel_spins(w, uid)
+    pool = _wheel_pool(w, spins)
+    locked = [r for r in SPIN_RARITIES if spins < r["min_spins"]]
+    note = ""
+    if locked:
+        note = (
+            f"\n\n🔒 **{locked[0]['label']}** unlocks after **{locked[0]['min_spins']} spins** "
+            f"— you're at **{spins}**, {max(0, locked[0]['min_spins'] - spins)} to go."
+        )
+    embed = info(
+        f"**Spin tokens:** {tokens}\n**Total spins:** {spins}\n\n"
+        f"**Current odds**\n{_wheel_odds(pool)}{note}\n\n"
+        f"`{PREFIX}spinwheel spin` · `{PREFIX}spinwheel list`",
+        "🎡 The Wheel",
+    )
+    await _wheel_reply(ctx, embed)
+
+
+@spinwheel.command(name="spin", description="Spend one token and spin the wheel")
+@commands.guild_only()
+async def spin_spin(ctx: commands.Context) -> None:
+    """Burn one token, spin, and show the reward to nobody else."""
+    w = _wheel(ctx.guild.id)
+    uid = ctx.author.id
+    tokens = _wheel_tokens(w, uid)
+    spins = _wheel_spins(w, uid)
+
+    if tokens <= 0:
+        await _wheel_reply(
+            ctx,
+            err(f"You have **no spin tokens**. Ask an admin for one with `{PREFIX}spinwheel tokens`."),
+        )
+        return
+
+    pool = _wheel_pool(w, spins)
+    if not pool:
+        await _wheel_reply(
+            ctx,
+            err("The wheel is empty — no rewards have been added yet. An admin can add one with "
+                f"`{PREFIX}spinwheel add`."),
+        )
+        return
+
+    # Token is spent before the wheel moves, so a crash can never give a free spin.
+    w["tokens"][str(uid)] = tokens - 1
+    if w["tokens"][str(uid)] <= 0:
+        w["tokens"].pop(str(uid), None)
+    w["spins"][str(uid)] = spins + 1
+    mark_dirty()
+
+    rarity, reward = _wheel_pick(pool)
+    new_spins = spins + 1
+
+    reel = [r["label"] for r, _ in pool]
+    frames = [_wheel_frame(reel[i % len(reel)], i) for i in range(8)]
+    frames.append(_wheel_frame(rarity["label"], 8))
+
+    if ctx.interaction is not None:
+        await ctx.interaction.response.send_message(embed=frames[0], ephemeral=True)
+        message = await ctx.interaction.original_response()
+    else:
+        try:
+            message = await ctx.author.send(embed=frames[0])
+        except discord.Forbidden:
+            await ctx.send(
+                embed=err("I can't DM you, so the spin would be public. Turn on DMs and retry."),
+                delete_after=10,
+            )
+            return
+
+    delay = 0.18
+    for frame in frames[1:]:
+        await asyncio.sleep(delay)
+        delay = min(delay * 1.22, 0.75)
+        try:
+            await message.edit(embed=frame)
+        except discord.HTTPException:
+            break
+
+    link = reward.get("url") or ""
+    description = f"## {reward['name']}"
+    if link:
+        description += f"\n\n[🔗 Open your reward]({link})"
+    else:
+        description += "\n\n*No link attached — contact an admin to claim it.*"
+
+    result = discord.Embed(
+        title=f"{rarity['emoji']} {rarity['label']}!",
+        description=description,
+        color=rarity["color"],
+    )
+    result.add_field(name="Spin", value=f"#{new_spins}")
+    result.add_field(name="Tokens left", value=str(max(0, tokens - 1)))
+    remaining = max(0, LEGENDARY_MIN_SPINS - new_spins)
+    result.set_footer(
+        text=(
+            f"Legendary unlocks in {remaining} more spin(s)"
+            if remaining
+            else "Legendary is unlocked"
+        )
+    )
+    try:
+        await message.edit(embed=result)
+    except discord.HTTPException:
+        pass
+
+
+@spinwheel.command(name="add", description="Add a reward link to the wheel (admin)")
+@commands.guild_only()
+@commands.has_permissions(manage_guild=True)
+async def spin_add(ctx: commands.Context, rarity: str, name: str, url: Optional[str] = None) -> None:
+    """!spinwheel add <common|rare|superrare|epic|mythic|legendary> <name> [link]"""
+    key = SPIN_ALIASES.get(rarity.strip().lower())
+    if key is None:
+        await _wheel_reply(
+            ctx,
+            err("Unknown rarity. Use one of: " + ", ".join(r["label"] for r in SPIN_RARITIES)),
+        )
+        return
+    name = name.strip()
+    if not name:
+        await _wheel_reply(ctx, err("Give the reward a name."))
+        return
+    w = _wheel(ctx.guild.id)
+    rows = w["rewards"].setdefault(key, [])
+    rows.append({
+        "name": name[:100],
+        "url": (url or "").strip()[:500],
+        "by": ctx.author.id,
+        "at": time.time(),
+    })
+    mark_dirty()
+    meta = SPIN_BY_KEY[key]
+    await _wheel_reply(
+        ctx,
+        ok(
+            f"Added **{name}** to {meta['emoji']} **{meta['label']}** "
+            f"(reward #{len(rows)}).\nOdds: {_wheel_odds(_wheel_pool(w, 0))}",
+            "🎡 Reward added",
+        ),
+    )
+
+
+@spinwheel.command(name="remove", description="Remove a reward by number (admin)")
+@commands.guild_only()
+@commands.has_permissions(manage_guild=True)
+async def spin_remove(ctx: commands.Context, rarity: str, number: int) -> None:
+    """!spinwheel remove <rarity> <number from !spinwheel list>"""
+    key = SPIN_ALIASES.get(rarity.strip().lower())
+    if key is None:
+        await _wheel_reply(ctx, err("Unknown rarity."))
+        return
+    w = _wheel(ctx.guild.id)
+    rows = w["rewards"].get(key) or []
+    if not 1 <= number <= len(rows):
+        await _wheel_reply(
+            ctx,
+            err(f"{SPIN_BY_KEY[key]['label']} has {len(rows)} reward(s) — pick 1-{len(rows)}."),
+        )
+        return
+    gone = rows.pop(number - 1)
+    if not rows:
+        w["rewards"].pop(key, None)
+    mark_dirty()
+    await _wheel_reply(ctx, ok(f"Removed **{gone['name']}** from {SPIN_BY_KEY[key]['label']}.", "🎡 Reward removed"))
+
+
+@spinwheel.command(name="tokens", description="Give or take spin tokens (admin)")
+@commands.guild_only()
+@commands.has_permissions(manage_guild=True)
+async def spin_tokens(ctx: commands.Context, member: discord.Member, amount: int) -> None:
+    """!spinwheel tokens @member 3   (negative amounts take tokens away)"""
+    if amount == 0:
+        await _wheel_reply(ctx, err("Amount can't be zero."))
+        return
+    w = _wheel(ctx.guild.id)
+    current = _wheel_tokens(w, member.id)
+    new = max(0, current + amount)
+    if new:
+        w["tokens"][str(member.id)] = new
+    else:
+        w["tokens"].pop(str(member.id), None)
+    mark_dirty()
+    verb = "gave" if amount > 0 else "took"
+    await _wheel_reply(
+        ctx,
+        ok(f"{verb.capitalize()} **{abs(amount)}** token(s) {'to' if amount > 0 else 'from'} "
+           f"{member.mention}.\nThey now hold **{new}** (was {current}).", "🎟 Tokens"),
+    )
+
+
+@spinwheel.command(name="list", description="List every reward on the wheel")
+@commands.guild_only()
+async def spin_list(ctx: commands.Context) -> None:
+    """Every reward an admin has added, grouped by rarity."""
+    w = _wheel(ctx.guild.id)
+    lines: list[str] = []
+    for rarity in SPIN_RARITIES:
+        rows = w["rewards"].get(rarity["key"]) or []
+        if not rows:
+            continue
+        lines.append(f"**{rarity['emoji']} {rarity['label']}**")
+        for i, row in enumerate(rows, 1):
+            link = f" — [link]({row['url']})" if row.get("url") else ""
+            lines.append(f"`{i}.` {row['name']}{link}")
+        lines.append("")
+    if not lines:
+        await _wheel_reply(ctx, info(f"No rewards yet. Admins: `{PREFIX}spinwheel add`.", "🎡 Empty wheel"))
+        return
+    embed = info("\n".join(lines)[:3900], "🎡 Wheel rewards")
+    embed.add_field(
+        name="Odds (your current pool)",
+        value=_wheel_odds(_wheel_pool(w, _wheel_spins(w, ctx.author.id))),
+        inline=False,
+    )
+    embed.set_footer(
+        text=f"Legendary needs {LEGENDARY_MIN_SPINS}+ spins · 1 token per spin · results are private"
+    )
+    await _wheel_reply(ctx, embed)
+
+
+@spinwheel.command(name="stats", description="Your spins, tokens and legendary progress")
+@commands.guild_only()
+async def spin_stats(ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    """Spin count, token balance and how far the legendary unlock is."""
+    target = member or ctx.author
+    w = _wheel(ctx.guild.id)
+    spins = _wheel_spins(w, target.id)
+    tokens = _wheel_tokens(w, target.id)
+    remaining = max(0, LEGENDARY_MIN_SPINS - spins)
+    embed = info(
+        f"**Spins:** {spins}\n**Tokens:** {tokens}\n**Legendary:** "
+        + ("unlocked ✅" if remaining == 0 else f"{remaining} more spin(s) 🔒"),
+        f"🎡 {target.display_name}",
+    )
+    await _wheel_reply(ctx, embed)
+
+
+# ===========================================================================
 # HELP CATEGORIES  (also used by !help — keep names in sync with @bot.command)
 # ===========================================================================
 
@@ -5155,6 +5552,7 @@ CATEGORIES: dict[str, list[str]] = {
         "addrole", "removerole", "nick", "say", "announce",
     ],
     "ℹ️ Info": ["userinfo", "serverinfo", "avatar", "servericon", "roles", "channelinfo", "snipe"],
+    "🎡 Wheel": ["spinwheel"],
     "🧰 Utility": [
         "afk", "remind", "poll", "math", "b64", "password", "randomnumber",
         "uuidgen", "lmgtfy", "timestamp",

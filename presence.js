@@ -49,6 +49,11 @@ const DIAG_DIR = 'diagnostics';
 const DIAG_FILE = path.join(DIAG_DIR, 'last-failure.log');
 const DIAG_CHARS = 12000;          // kept per failure block
 const MAX_QUICK_FAILURES = 6;      // give up only after this many
+const HEARTBEAT_FILE = 'heartbeat.json';
+const HEARTBEAT_WRITE_MS = 30 * 1000;        // refresh the file on disk
+const HEARTBEAT_COMMIT_MS = 10 * 60 * 1000;  // publish it to the repo
+const FAST_RESTART_MS = 1000;                // bot died inside its slice
+const SLICE_RESTART_MS = 5000;               // planned 20-minute boundary
 const startedAt = Date.now();
 
 let child = null;
@@ -105,6 +110,73 @@ function writeDiagnostics(reason, code, signal, sliceMs) {
   } catch (e) {
     console.log(`[${stamp()}] could not write diagnostics: ${e.message}`);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Heartbeat
+//
+// Written to disk every 30s and committed to the repo every 10 minutes, so the
+// file's `updated_at` is a live "is it up?" signal for anyone outside Actions.
+// ---------------------------------------------------------------------------
+let botState = 'starting';       // starting | running | restarting | stopping | stopped
+let lastBotStart = null;
+let lastBotExit = null;
+let lastExitCode = null;
+let lastExitSignal = null;
+let slicesDone = 0;
+let restartCount = 0;
+let quickFailures = 0;
+let committing = null;
+let heartbeatTimer = null;
+let heartbeatCommitTimer = null;
+
+function runUrl() {
+  const repo = process.env.GITHUB_REPOSITORY || '?';
+  const run = process.env.GITHUB_RUN_ID;
+  return run ? `https://github.com/${repo}/actions/runs/${run}` : null;
+}
+
+function writeHeartbeat() {
+  try {
+    const now = Date.now();
+    const payload = {
+      updated_at: stamp(),
+      updated_epoch: Math.floor(now / 1000),
+      state: botState,
+      alive: botState === 'running',
+      pid: child ? child.pid : null,
+      bot_uptime_s: lastBotStart && botState === 'running'
+        ? Math.round((now - lastBotStart) / 1000)
+        : 0,
+      slices_completed: slicesDone,
+      restarts: restartCount,
+      quick_failures: quickFailures,
+      last_bot_start: lastBotStart ? new Date(lastBotStart).toISOString() : null,
+      last_bot_exit: lastBotExit ? new Date(lastBotExit).toISOString() : null,
+      last_exit: { code: lastExitCode, signal: lastExitSignal },
+      job: {
+        started_at: new Date(startedAt).toISOString(),
+        ends_at: new Date(startedAt + MAX_RUNTIME_MS).toISOString(),
+        elapsed_min: Number(elapsedMin()),
+        run_url: runUrl(),
+        sha: (process.env.GITHUB_SHA || '').slice(0, 7) || null,
+      },
+      note: 'state=running and updated_at moving = bot is up; stale updated_at = job ended or died',
+    };
+    fs.writeFileSync(HEARTBEAT_FILE, JSON.stringify(payload, null, 2) + '\n');
+  } catch (e) {
+    console.log(`[${stamp()}] heartbeat write failed: ${e.message}`);
+  }
+}
+
+function startHeartbeat() {
+  writeHeartbeat();
+  heartbeatTimer = setInterval(writeHeartbeat, HEARTBEAT_WRITE_MS);
+  heartbeatCommitTimer = setInterval(async () => {
+    writeHeartbeat();
+    await commitData();     // also persists state a few times per slice
+  }, HEARTBEAT_COMMIT_MS);
+  for (const t of [heartbeatTimer, heartbeatCommitTimer]) if (t.unref) t.unref();
 }
 
 // ---------------------------------------------------------------------------
@@ -211,7 +283,13 @@ async function checkVisibility() {
   return repoIsPrivate;
 }
 
-async function commitData() {
+function commitData() {
+  if (committing) return committing;     // never let two commits race
+  committing = commitDataInner().finally(() => { committing = null; });
+  return committing;
+}
+
+async function commitDataInner() {
   const saved = saveState();
   await checkVisibility();
 
@@ -219,7 +297,8 @@ async function commitData() {
   git(['config', 'user.email', 'actions@users.noreply.github.com']);
   if (saved) writeDailySnapshot();
 
-  const paths = [STATE_FILE, BACKUP_DIR, DIAG_DIR].filter((p) => fs.existsSync(p));
+  writeHeartbeat();
+  const paths = [STATE_FILE, BACKUP_DIR, DIAG_DIR, HEARTBEAT_FILE].filter((p) => fs.existsSync(p));
   if (!paths.length) {
     console.log(`[${stamp()}] nothing to save yet`);
     return;
@@ -258,6 +337,9 @@ function runBot(sliceMs) {
     let sliceEnding = false;   // set when WE asked the bot to stop
     console.log(`[${stamp()}] starting bot (slice ${sliceMs / 60000} min)`);
     child = spawn(PY, ['-u', 'bot.py'], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+    botState = 'running';
+    lastBotStart = Date.now();
+    writeHeartbeat();
 
     // Relay to the job log and keep the tail for the crash report.
     for (const [stream, out] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
@@ -287,6 +369,11 @@ function runBot(sliceMs) {
 
     child.on('exit', (code, signal) => {
       console.log(`[${stamp()}] bot exited code=${code} signal=${signal}`);
+      lastBotExit = Date.now();
+      lastExitCode = code;
+      lastExitSignal = signal;
+      botState = sliceEnding || stopping ? 'restarting' : 'crashed';
+      writeHeartbeat();
       if (!stopping && !sliceEnding && code !== 0) {
         console.error('--- last bot output ---');
         console.error(botTail.slice(-25).join('\n') || '(none)');
@@ -307,6 +394,9 @@ function runBot(sliceMs) {
 function shutdown(signal) {
   if (stopping) return;
   stopping = true;
+  botState = 'stopping';
+  for (const t of [heartbeatTimer, heartbeatCommitTimer]) if (t) clearInterval(t);
+  writeHeartbeat();
   console.log(`[${stamp()}] ${signal} received — stopping bot`);
   if (child) { try { child.kill('SIGTERM'); } catch { /* ignore */ } }
   setTimeout(async () => {
@@ -329,13 +419,14 @@ process.on('SIGINT', () => shutdown('SIGINT'));
   }
 
   loadState();
+  startHeartbeat();
 
-  let quickFailures = 0;
   while (!stopping && Date.now() - startedAt < MAX_RUNTIME_MS) {
     const duration = await runBot(SLICE_MS);
     if (stopping) break;
 
     quickFailures = duration < 45000 ? quickFailures + 1 : 0;
+    if (duration >= SLICE_MS - 2000) slicesDone += 1;
 
     if (quickFailures >= MAX_QUICK_FAILURES) {
       console.error('');
@@ -361,11 +452,28 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 
     await commitData();
     if (Date.now() - startedAt >= MAX_RUNTIME_MS) break;
-    console.log(`[${stamp()}] restarting in 5s (${elapsedMin()}m elapsed)`);
-    await new Promise((r) => setTimeout(r, 5000));
+
+    // A crash inside the slice is an outage: come back as fast as Discord allows.
+    const diedMidSlice = duration < SLICE_MS - 2000;
+    const waitMs = diedMidSlice ? FAST_RESTART_MS : SLICE_RESTART_MS;
+    if (diedMidSlice) {
+      restartCount += 1;
+      botState = 'restarting';
+      writeHeartbeat();
+      console.log(
+        `[${stamp()}] bot died ${Math.round(duration / 1000)}s into a ` +
+        `${Math.round(SLICE_MS / 60000)}-minute slice — restarting in ${waitMs / 1000}s`
+      );
+    } else {
+      console.log(`[${stamp()}] slice boundary — restarting in ${waitMs / 1000}s (${elapsedMin()}m elapsed)`);
+    }
+    await new Promise((r) => setTimeout(r, waitMs));
   }
 
+  botState = 'stopped';
+  writeHeartbeat();
   await commitData();
+  for (const t of [heartbeatTimer, heartbeatCommitTimer]) if (t) clearInterval(t);
   console.log(`[${stamp()}] reached the runtime limit at ${elapsedMin()}m — next cron continues`);
   process.exit(0);
 })();

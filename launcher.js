@@ -117,6 +117,101 @@ function writeDiagnostics(reason, code, signal, sliceMs) {
 }
 
 // ---------------------------------------------------------------------------
+// Crash reporting that needs no permissions
+//
+// git push on this repo is read-only, so diagnostics never reach the checkout.
+// Action annotations and the step summary ARE public on a public repo, so the
+// reason for a failure is visible on the run page without any token.
+// ---------------------------------------------------------------------------
+function classifyFailure() {
+  const text = botTail.join('\n');
+  if (/LoginFailure|Improper token|401: Unauthorized|401 Unauthorized/i.test(text)) {
+    return 'Discord rejected the token (401) — the DISCORD_TOKEN repo secret is invalid or was reset';
+  }
+  if (/PrivilegedIntentsRequired/i.test(text)) {
+    return 'a privileged intent is disabled in the Developer Portal (Message Content / Members)';
+  }
+  if (/ModuleNotFoundError|No module named/i.test(text)) {
+    return 'a Python dependency is missing — check requirements.txt';
+  }
+  if (/EADDRINUSE|Cannot connect to host|getaddrinfo|Temporary failure in name resolution/i.test(text)) {
+    return 'network/DNS failure on the runner';
+  }
+  if (/No token set/i.test(text)) {
+    return 'DISCORD_TOKEN was empty in the job environment';
+  }
+  return 'unclassified — see the tail below';
+}
+
+function publishCrash(reason, code, signal, sliceMs) {
+  const tail = (botTail.join('\n') || '(no output)').slice(-1200);
+  const summary = `${classifyFailure()} [exit=${code} signal=${signal} after ${Math.round(sliceMs / 1000)}s]`;
+  const body = `${reason}: ${summary}\n${tail}`;
+  // 1. Annotation on the public run page.
+  try {
+    console.log(`::error title=Synergy crash::${body.replace(/%/g, '%25').replace(/\r?\n/g, '%0A').slice(0, 6000)}`);
+  } catch { /* ignore */ }
+  // 2. Step summary (also public).
+  try {
+    const file = process.env.GITHUB_STEP_SUMMARY;
+    if (file) {
+      fs.appendFileSync(
+        file,
+        `### ${reason}\n\n**${summary}**\n\n\`\`\`\n${tail.slice(-1500)}\n\`\`\`\n\n`
+      );
+    }
+  } catch { /* ignore */ }
+  // 3. Discord DM to the app owner (works when the token is valid).
+  void dmOwner(`${reason}\n${summary}\n\n${tail.slice(-1400)}`);
+}
+
+// At most one DM per 30 minutes; never throws, never awaited.
+let lastDmAt = 0;
+let dmOwnerId = null;
+let dmChannelId = null;
+
+async function discordApi(method, pathname, payload) {
+  const res = await fetch(`https://discord.com/api/v10${pathname}`, {
+    method,
+    headers: {
+      Authorization: `Bot ${TOKEN}`,
+      'Content-Type': 'application/json',
+      'User-Agent': 'synergy-launcher',
+    },
+    body: payload ? JSON.stringify(payload) : undefined,
+  });
+  if (!res.ok) throw new Error(`${method} ${pathname} -> HTTP ${res.status}`);
+  return res.json();
+}
+
+async function dmOwner(text) {
+  if (!TOKEN) return;
+  if (Date.now() - lastDmAt < 30 * 60 * 1000) {
+    console.log(`[${stamp()}] crash DM skipped (one per 30 min)`);
+    return;
+  }
+  lastDmAt = Date.now();
+  try {
+    if (!dmOwnerId) {
+      const app = await discordApi('GET', '/applications/@me');
+      dmOwnerId = app && app.owner ? app.owner.id : null;
+    }
+    if (!dmOwnerId) throw new Error('owner id unavailable');
+    if (!dmChannelId) {
+      const channel = await discordApi('POST', '/users/@me/channels', { recipient_id: dmOwnerId });
+      dmChannelId = channel && channel.id;
+    }
+    if (!dmChannelId) throw new Error('DM channel unavailable');
+    await discordApi('POST', `/channels/${dmChannelId}/messages`, {
+      content: String(text).slice(0, 1900),
+    });
+    console.log(`[${stamp()}] crash DM sent to owner ${dmOwnerId}`);
+  } catch (e) {
+    console.log(`[${stamp()}] crash DM failed: ${e.message}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Overlap guard
 //
 // Queued runs (concurrency: cancel-in-progress: false) start the instant the
@@ -387,13 +482,17 @@ function runBot(sliceMs) {
     botTail = [];
     let sliceEnding = false;   // set when WE asked the bot to stop
     console.log(`[${stamp()}] starting bot (slice ${sliceMs / 60000} min)`);
-    child = spawn(PY, ['-u', 'bot.py'], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+    // Bind the handle locally. The old code used the module-level `child` inside
+    // its timers, so a timer armed for THIS slice killed the NEXT one.
+    const proc = spawn(PY, ['-u', 'bot.py'], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+    child = proc;
+    let killTimer = null;
     botState = 'running';
     lastBotStart = Date.now();
     writeHeartbeat();
 
     // Relay to the job log and keep the tail for the crash report.
-    for (const [stream, out] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+    for (const [stream, out] of [[proc.stdout, process.stdout], [proc.stderr, process.stderr]]) {
       stream.on('data', (chunk) => {
         const text = chunk.toString();
         out.write(text);
@@ -406,19 +505,23 @@ function runBot(sliceMs) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      child = null;
+      if (killTimer) clearTimeout(killTimer);
+      if (child === proc) child = null;
       resolve(Date.now() - sliceStart);
     };
 
     const timer = setTimeout(() => {
-      if (!child) return;
+      if (settled) return;
       sliceEnding = true;
       console.log(`[${stamp()}] slice done — SIGTERM so the bot flushes its state`);
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
-      setTimeout(() => { if (child) { try { child.kill('SIGKILL'); } catch { /* ignore */ } } }, 30000);
+      try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+      killTimer = setTimeout(() => {
+        if (settled) return;
+        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+      }, 30000);
     }, sliceMs);
 
-    child.on('exit', (code, signal) => {
+    proc.on('exit', (code, signal) => {
       console.log(`[${stamp()}] bot exited code=${code} signal=${signal}`);
       lastBotExit = Date.now();
       lastExitCode = code;
@@ -429,14 +532,17 @@ function runBot(sliceMs) {
         console.error('--- last bot output ---');
         console.error(botTail.slice(-25).join('\n') || '(none)');
         writeDiagnostics('bot exited non-zero', code, signal, sliceMs);
+        publishCrash('bot exited non-zero', code, signal, sliceMs);
       } else if (sliceEnding && signal === 'SIGKILL') {
         writeDiagnostics('bot ignored SIGTERM for 30s and was SIGKILLed', code, signal, sliceMs);
+        publishCrash('bot ignored SIGTERM for 30s', code, signal, sliceMs);
       }
       finish();
     });
-    child.on('error', (e) => {
+    proc.on('error', (e) => {
       console.error(`[${stamp()}] could not start bot: ${e.message}`);
       writeDiagnostics(`spawn failed: ${e.message}`, null, null, sliceMs);
+      publishCrash(`spawn failed: ${e.message}`, null, null, sliceMs);
       finish();
     });
   });

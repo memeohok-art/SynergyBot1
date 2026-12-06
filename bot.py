@@ -5661,6 +5661,7 @@ try:
         info=info,
         categories=CATEGORIES,
         grant_token=_grant_spin_token,
+        staff_ids=SPIN_TOKEN_ADMINS,
     )
     print("✅ applications commands loaded (apply / apps / accept / decline)")
 except Exception as _exc:  # noqa: BLE001

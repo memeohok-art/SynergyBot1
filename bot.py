@@ -5236,6 +5236,24 @@ def _wheel_audit(w: dict, actor_id: int, target_id: int, delta: int, balance: in
         del log[:-200]
 
 
+def _grant_spin_token(user_id: int, guild_id: int, actor_id: int, amount: int = 1) -> int:
+    """Add tokens outside the command surface (e.g. accepting a content creator).
+
+    Every caller lands in the same audit trail as /spinwheel tokens, so a grant is
+    always attributable even when it was triggered by another command.
+    """
+    w = _wheel(guild_id)
+    current = _wheel_tokens(w, user_id)
+    new = max(0, current + amount)
+    if new:
+        w["tokens"][str(user_id)] = new
+    else:
+        w["tokens"].pop(str(user_id), None)
+    _wheel_audit(w, actor_id, user_id, amount, new)
+    mark_dirty()
+    return new
+
+
 def _wheel_spins(w: dict, user_id: int) -> int:
     return int(w["spins"].get(str(user_id), 0))
 
@@ -5642,6 +5660,7 @@ try:
         err=err,
         info=info,
         categories=CATEGORIES,
+        grant_token=_grant_spin_token,
     )
     print("✅ applications commands loaded (apply / apps / accept / decline)")
 except Exception as _exc:  # noqa: BLE001

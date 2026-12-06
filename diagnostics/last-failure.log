@@ -239,3 +239,49 @@ Traceback (most recent call last):
     raise LoginFailure('Improper token has been passed.') from exc
 discord.errors.LoginFailure: Improper token has been passed.
 
+=== 2026-12-06T14:07:44.012Z ===
+reason:  bot exited non-zero
+exit:    code=1 signal=null
+timing:  20.0 min into slice, 8.1 min into job
+run:     47658141271 (https://github.com/memeohok-art/SynergyBot1/actions/runs/47658141271)
+sha:     a7180c4781a97cc2bcda19880c4b36556abdc152
+--- last bot output ---
+Could not check the members intent (HTTP Error 401: Unauthorized) - assuming it is off.
+✅ applications commands loaded (apply / apps / accept / decline)
+Saved to /home/runner/work/SynergyBot1/SynergyBot1/botdata.json
+Traceback (most recent call last):
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/http.py", line 844, in static_login
+    data = await self.request(Route('GET', '/users/@me'))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/http.py", line 778, in request
+    raise HTTPException(response, data)
+discord.errors.HTTPException: 401 Unauthorized (error code: 0): 401: Unauthorized
+The above exception was the direct cause of the following exception:
+Traceback (most recent call last):
+  File "/home/runner/work/SynergyBot1/SynergyBot1/bot.py", line 5664, in <module>
+    main()
+  File "/home/runner/work/SynergyBot1/SynergyBot1/bot.py", line 5656, in main
+    bot.run(TOKEN, log_handler=None)
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/client.py", line 933, in run
+    asyncio.run(runner())
+  File "/usr/lib/python3.12/asyncio/runners.py", line 194, in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/base_events.py", line 687, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/client.py", line 922, in runner
+    await self.start(token, reconnect=reconnect)
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/client.py", line 850, in start
+    await self.login(token)
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/client.py", line 679, in login
+    data = await self.http.static_login(token)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/http.py", line 848, in static_login
+    raise LoginFailure('Improper token has been passed.') from exc
+discord.errors.LoginFailure: Improper token has been passed.
+

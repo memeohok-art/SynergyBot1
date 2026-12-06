@@ -1,5 +1,6 @@
-"""Synergy applications — creators apply with a channel handle, the owner accepts or
-declines, and an accepted channel is handed to the comment bot.
+"""Synergy content creators — people apply with a channel handle to become an approved
+creator. The owner accepts or declines. An accepted creator is handed to the comment
+bot (which starts commenting on their videos) and is paid one spin token for the wheel.
 
 Design notes
 ------------
@@ -10,6 +11,8 @@ Design notes
 * On accept, the bot posts "<handle> <code>" into WELCOME_CHANNEL_ID. The comment
   bot polls that channel, checks the code is live in the channel description, and
   starts commenting. This bot never needs YouTube credentials.
+* Accepting also grants exactly one spin token through the wheel's audited grant
+  helper, so creator payouts appear in the same trail as /spinwheel tokens.
 * State lives in applications.json next to bot.py (override with APPLICATIONS_FILE).
 """
 
@@ -187,15 +190,15 @@ def attach(
 
     @bot.hybrid_command(name="apps", with_app_command=True)
     async def apps_cmd(ctx: commands.Context) -> None:
-        """List pending channel applications (owner only)."""
+        """Review pending content creator applications (owner only)."""
         if not is_owner(ctx.author.id):
-            await ctx.send(embed=err("Only the bot owner can review applications."))
+            await ctx.send(embed=err("Only the bot owner can review creator applications."))
             return
 
         data = _load()
         pending = [a for a in data["applications"].values() if a.get("status") == "pending"]
         if not pending:
-            await ctx.send(embed=info("No pending applications right now."))
+            await ctx.send(embed=info("No creator applications waiting right now."))
             return
 
         lines = []
@@ -205,7 +208,7 @@ def attach(
                 f"  code `{a['code']}` • {a.get('applied_at', '')}"
             )
         embed = discord.Embed(
-            title=f"📥 {len(pending)} pending application(s)",
+            title=f"🎙 {len(pending)} creator application(s) waiting",
             colour=0x5EEAD4,
             description="\n\n".join(lines[:15]),
         )
@@ -214,16 +217,16 @@ def attach(
 
     @bot.hybrid_command(name="accept", with_app_command=True)
     async def accept_cmd(ctx: commands.Context, target: str) -> None:
-        """Approve an application (owner only)."""
+        """Accept a content creator application (owner only)."""
         if not is_owner(ctx.author.id):
-            await ctx.send(embed=err("Only the bot owner can accept applications."))
+            await ctx.send(embed=err("Only the bot owner can accept creators."))
             return
 
         data = _load()
         apps = data["applications"]
         app = _find(apps, target)
         if not app:
-            await ctx.send(embed=err(f"No application found for `{target}`."))
+            await ctx.send(embed=err(f"No creator application found for `{target}`."))
             return
         if app.get("status") == "accepted":
             await ctx.send(embed=info(f"{app['handle']} was already accepted."))
@@ -265,7 +268,8 @@ def attach(
         embed = ok(
             f"**{app['handle']}** approved.\n"
             + (
-                "Handed to the comment bot in the welcome channel — it verifies the code, then starts commenting."
+                "Handed to the comment bot in the welcome channel — it verifies the code, then "
+                "starts commenting on their videos."
                 if delivered
                 else "⚠️ `WELCOME_CHANNEL_ID` is not set, so the comment bot was not notified. "
                 f"Set it, or post this by hand: `{handoff}`"
@@ -290,15 +294,15 @@ def attach(
 
     @bot.hybrid_command(name="decline", with_app_command=True)
     async def decline_cmd(ctx: commands.Context, target: str) -> None:
-        """Decline an application (owner only)."""
+        """Decline a content creator application (owner only)."""
         if not is_owner(ctx.author.id):
-            await ctx.send(embed=err("Only the bot owner can decline applications."))
+            await ctx.send(embed=err("Only the bot owner can decline creators."))
             return
 
         data = _load()
         app = _find(data["applications"], target)
         if not app:
-            await ctx.send(embed=err(f"No application found for `{target}`."))
+            await ctx.send(embed=err(f"No creator application found for `{target}`."))
             return
 
         app["status"] = "declined"
@@ -311,13 +315,13 @@ def attach(
                 user = bot.get_user(app["user_id"]) or await bot.fetch_user(app["user_id"])
                 if user:
                     await user.send(
-                        f"Your application for **{app['handle']}** was declined. "
+                        f"Your creator application for **{app['handle']}** was declined. "
                         f"You can apply again later with `{prefix}apply`."
                     )
             except Exception:  # noqa: BLE001
                 pass
 
     for name in ("apply", "apps", "accept", "decline"):
-        categories.setdefault("📥 Applications", [])
-        if name not in categories["📥 Applications"]:
-            categories["📥 Applications"].append(name)
+        categories.setdefault("🎙 Content creators", [])
+        if name not in categories["🎙 Content creators"]:
+            categories["🎙 Content creators"].append(name)

@@ -1,18 +1,30 @@
 name: synergy-presence
 
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'heartbeat.json'
+      - 'state.enc.json'
+      - 'backups/**'
+      - 'diagnostics/**'
   schedule:
-    - cron: '0 */5 * * *'
+    - cron: '7 * * * *'        # hourly, off the top of the hour
+    - cron: '23 */2 * * *'     # second chance every other hour
   workflow_dispatch: {}
 
 concurrency:
   group: synergy-presence
-  cancel-in-progress: true
+  cancel-in-progress: false    # queue the next run; never kill the live bot
 
 jobs:
   presence:
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    timeout-minutes: 360       # GitHub's hard ceiling
+    permissions:
+      contents: write          # state + heartbeat must be committable
+    env:
+      MAX_RUNTIME_MINUTES: '352'
     steps:
       - uses: actions/checkout@v5
 
@@ -20,16 +32,13 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install discord.js
-        run: npm install discord.js@14 --no-audit --no-fund
+      - name: Cache the bot virtualenv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ hashFiles('requirements.txt') }}
 
-      - name: Hold the gateway connection
+      - name: Run the bot
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
         run: node presence.js
-        name: synergy-presence
-
-on:
-  push:
-    branches: [main]
-    paths-ignore:

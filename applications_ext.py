@@ -127,11 +127,27 @@ def attach(
     info: Callable[[str, str], discord.Embed],
     categories: dict,
     grant_token: Optional[Callable[[int, int, int], int]] = None,
+    staff_ids: Optional[set] = None,
 ) -> None:
     """Register the application commands on an existing bot."""
 
-    def is_owner(user_id: int) -> bool:
-        return bool(owner_id) and user_id == owner_id
+    managers = set(staff_ids or ())
+
+    async def is_owner(user_id: int) -> bool:
+        """Owner by id, by configured staff list, or by resolving the app owner.
+
+        The id alone is not enough: on a hosted runner OWNER_ID is usually unset, and
+        the old check then refused every accept with "only the bot owner can accept".
+        """
+        if owner_id and user_id == owner_id:
+            return True
+        if user_id in managers:
+            return True
+        try:
+            owner = await get_owner()
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(owner) and getattr(owner, "id", 0) == user_id
 
     @bot.hybrid_command(name="apply", with_app_command=True)
     async def apply_cmd(ctx: commands.Context, handle: str) -> None:
@@ -191,8 +207,8 @@ def attach(
     @bot.hybrid_command(name="apps", with_app_command=True)
     async def apps_cmd(ctx: commands.Context) -> None:
         """Review pending content creator applications (owner only)."""
-        if not is_owner(ctx.author.id):
-            await ctx.send(embed=err("Only the bot owner can review creator applications."))
+        if not await is_owner(ctx.author.id):
+            await ctx.send(embed=err("Only the owner or a creator manager can review creator applications."))
             return
 
         data = _load()
@@ -218,8 +234,8 @@ def attach(
     @bot.hybrid_command(name="accept", with_app_command=True)
     async def accept_cmd(ctx: commands.Context, target: str) -> None:
         """Accept a content creator application (owner only)."""
-        if not is_owner(ctx.author.id):
-            await ctx.send(embed=err("Only the bot owner can accept creators."))
+        if not await is_owner(ctx.author.id):
+            await ctx.send(embed=err("Only the owner or a creator manager can accept creators."))
             return
 
         data = _load()
@@ -295,8 +311,8 @@ def attach(
     @bot.hybrid_command(name="decline", with_app_command=True)
     async def decline_cmd(ctx: commands.Context, target: str) -> None:
         """Decline a content creator application (owner only)."""
-        if not is_owner(ctx.author.id):
-            await ctx.send(embed=err("Only the bot owner can decline creators."))
+        if not await is_owner(ctx.author.id):
+            await ctx.send(embed=err("Only the owner or a creator manager can decline creators."))
             return
 
         data = _load()

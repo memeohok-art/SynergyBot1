@@ -5173,6 +5173,12 @@ SPINWHEEL: dict[str, dict] = {}   # guild_id -> {"rewards": {}, "tokens": {}, "s
 
 LEGENDARY_MIN_SPINS = 20
 
+# Only these accounts may hand out spin tokens — not admins, not the server owner.
+SPIN_TOKEN_ADMINS: set[int] = {
+    1482430255972221050,   # themasteroogway_
+    1521772916914786384,   # matrexxx._.
+}
+
 SPIN_RARITIES: list[dict] = [
     {"key": "common",    "label": "Common",     "emoji": "⚪", "weight": 50, "color": 0x95A5A6, "min_spins": 0},
     {"key": "rare",      "label": "Rare",       "emoji": "🔵", "weight": 25, "color": 0x3498DB, "min_spins": 0},
@@ -5459,11 +5465,16 @@ async def spin_remove(ctx: commands.Context, rarity: str, number: int) -> None:
     await _wheel_reply(ctx, ok(f"Removed **{gone['name']}** from {SPIN_BY_KEY[key]['label']}.", "🎡 Reward removed"))
 
 
-@spinwheel.command(name="tokens", description="Give or take spin tokens (admin)")
+@spinwheel.command(name="tokens", description="Give or take spin tokens (restricted)")
 @commands.guild_only()
-@commands.has_permissions(manage_guild=True)
 async def spin_tokens(ctx: commands.Context, member: discord.Member, amount: int) -> None:
     """!spinwheel tokens @member 3   (negative amounts take tokens away)"""
+    if ctx.author.id not in SPIN_TOKEN_ADMINS:
+        await _wheel_reply(
+            ctx,
+            err("Only **@themasteroogway_** and **@matrexxx._.** can hand out spin tokens."),
+        )
+        return
     if amount == 0:
         await _wheel_reply(ctx, err("Amount can't be zero."))
         return

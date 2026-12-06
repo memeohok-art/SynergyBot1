@@ -194,12 +194,21 @@ Traceback (most recent call last):
 discord.errors.LoginFailure
 : Improper token has been passed.
 
+<<<<<<< Updated upstream
 === 2026-12-06T14:03:41.756Z ===
 reason:  bot exited non-zero
 exit:    code=1 signal=null
 timing:  20.0 min into slice, 4.0 min into job
 run:     47658141271 (https://github.com/memeohok-art/SynergyBot1/actions/runs/47658141271)
 sha:     a7180c4781a97cc2bcda19880c4b36556abdc152
+=======
+=== 2026-12-06T14:08:00.963Z ===
+reason:  bot exited non-zero
+exit:    code=1 signal=null
+timing:  20.0 min into slice, 0.1 min into job
+run:     47658432910 (https://github.com/memeohok-art/SynergyBot1/actions/runs/47658432910)
+sha:     b470279fc1fbd623ee01cc3f65225777043a4790
+>>>>>>> Stashed changes
 --- last bot output ---
 Could not check the members intent (HTTP Error 401: Unauthorized) - assuming it is off.
 ✅ applications commands loaded (apply / apps / accept / decline)
@@ -213,6 +222,7 @@ Traceback (most recent call last):
 discord.errors.HTTPException: 401 Unauthorized (error code: 0): 401: Unauthorized
 The above exception was the direct cause of the following exception:
 Traceback (most recent call last):
+<<<<<<< Updated upstream
   File "/home/runner/work/SynergyBot1/SynergyBot1/bot.py", line 5653, in <module>
     main()
   File "/home/runner/work/SynergyBot1/SynergyBot1/bot.py", line 5645, in main
@@ -259,6 +269,8 @@ Traceback (most recent call last):
 discord.errors.HTTPException: 401 Unauthorized (error code: 0): 401: Unauthorized
 The above exception was the direct cause of the following exception:
 Traceback (most recent call last):
+=======
+>>>>>>> Stashed changes
   File "/home/runner/work/SynergyBot1/SynergyBot1/bot.py", line 5664, in <module>
     main()
   File "/home/runner/work/SynergyBot1/SynergyBot1/bot.py", line 5656, in main
@@ -267,10 +279,19 @@ Traceback (most recent call last):
     asyncio.run(runner())
   File "/usr/lib/python3.12/asyncio/runners.py", line 194, in run
     return runner.run(main)
+<<<<<<< Updated upstream
            ^^^^^^^^^^^^^^^^
   File "/usr/lib/python3.12/asyncio/runners.py", line 118, in run
     return self._loop.run_until_complete(task)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+=======
+    ^^^^^^^^^
+^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+>>>>>>> Stashed changes
   File "/usr/lib/python3.12/asyncio/base_events.py", line 687, in run_until_complete
     return future.result()
            ^^^^^^^^^^^^^^^
@@ -280,8 +301,19 @@ Traceback (most recent call last):
     await self.login(token)
   File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/client.py", line 679, in login
     data = await self.http.static_login(token)
+<<<<<<< Updated upstream
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/http.py", line 848, in static_login
     raise LoginFailure('Improper token has been passed.') from exc
 discord.errors.LoginFailure: Improper token has been passed.
+=======
+^^^^^^^^^^^^
+^^^^^^^^^^
+^^^^^^^^
+^^^^^
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/http.py", line 848, in static_login
+    raise LoginFailure('Improper token has been passed.') from exc
+discord.errors.LoginFailure: 
+Improper token has been passed.
+>>>>>>> Stashed changes
 

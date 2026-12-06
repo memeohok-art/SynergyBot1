@@ -123,6 +123,7 @@ def attach(
     err: Callable[[str, str], discord.Embed],
     info: Callable[[str, str], discord.Embed],
     categories: dict,
+    grant_token: Optional[Callable[[int, int, int], int]] = None,
 ) -> None:
     """Register the application commands on an existing bot."""
 
@@ -131,7 +132,7 @@ def attach(
 
     @bot.hybrid_command(name="apply", with_app_command=True)
     async def apply_cmd(ctx: commands.Context, handle: str) -> None:
-        """Apply to have Synergy comment on your YouTube channel."""
+        """Apply to become a Synergy content creator."""
         clean = normalise_handle(handle)
         if not clean:
             await ctx.send(
@@ -150,7 +151,8 @@ def attach(
         if existing and existing.get("status") == "accepted":
             await ctx.send(
                 embed=info(
-                    f"Your channel **{existing['handle']}** is already approved and in the rotation."
+                    f"Your channel **{existing['handle']}** is already approved as a Synergy "
+                    f"content creator."
                 )
             )
             return
@@ -175,8 +177,9 @@ def attach(
                 f"**One step to prove it's yours:** paste this code at the end of your "
                 f"channel description in **YouTube Studio → Customisation → Basic info**:\n\n"
                 f"### `{code}`\n\n"
-                f"Then wait here. Once it's accepted, Synergy starts leaving one short comment "
-                f"on each new video — and you can remove the code."
+                f"Then wait here. Once you're accepted as a **content creator**, Synergy starts "
+                f"leaving one short comment on each new video, you receive **1 spin token** for "
+                f"the wheel, and you can remove the code."
             ),
         )
         embed.set_footer(text=f"Code checked against {clean} automatically • {_stamp()}")
@@ -230,6 +233,16 @@ def attach(
         app["accepted_at"] = _stamp()
         _save(data)
 
+        # Becoming a creator pays out one spin token; the wheel keeps an audit entry.
+        token_line = ""
+        if grant_token and ctx.guild and app.get("user_id"):
+            try:
+                balance = grant_token(int(app["user_id"]), int(ctx.guild.id), int(ctx.author.id))
+                token_line = f"\n🎙 Given **1 spin token** for the wheel (balance: {balance})."
+            except Exception as exc:  # noqa: BLE001
+                print(f"⚠️ could not grant spin token: {exc}")
+                token_line = "\n⚠️ Spin token could not be granted — check the logs."
+
         handoff = f"{app['handle']} {app['code']}"
         delivered = False
         if WELCOME_CHANNEL_ID:
@@ -256,7 +269,8 @@ def attach(
                 if delivered
                 else "⚠️ `WELCOME_CHANNEL_ID` is not set, so the comment bot was not notified. "
                 f"Set it, or post this by hand: `{handoff}`"
-            ),
+            )
+            + token_line,
             title="✅ Accepted",
         )
         await ctx.send(embed=embed)
@@ -266,8 +280,10 @@ def attach(
                 user = bot.get_user(app["user_id"]) or await bot.fetch_user(app["user_id"])
                 if user:
                     await user.send(
-                        f"Your channel **{app['handle']}** was approved. Synergy will leave one short "
-                        f"comment on each new video. You can remove the verification code now."
+                        f"You're in! Your channel **{app['handle']}** is now an approved Synergy "
+                        f"**content creator**. Synergy will leave one short comment on each new "
+                        f"video, and **1 spin token** has been added to your balance — use "
+                        f"`/spinwheel spin` to try the wheel. You can remove the code now."
                     )
             except Exception:  # noqa: BLE001
                 pass

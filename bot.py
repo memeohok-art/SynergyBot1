@@ -4870,6 +4870,11 @@ async def restore_state() -> None:
                     entry["rewards"][key] = clean
             entry["tokens"] = {str(u): int(n) for u, n in (saved.get("tokens") or {}).items() if int(n) > 0}
             entry["spins"] = {str(u): int(n) for u, n in (saved.get("spins") or {}).items() if int(n) > 0}
+            entry["audit"] = [
+                {"at": float(a.get("at", 0)), "by": int(a.get("by", 0)), "to": int(a.get("to", 0)),
+                 "delta": int(a.get("delta", 0)), "balance": int(a.get("balance", 0))}
+                for a in (saved.get("audit") or []) if isinstance(a, dict)
+            ][-200:]
             SPINWHEEL[str(gid)] = entry
             restored_wheels += 1
         except Exception:
@@ -5217,6 +5222,20 @@ def _wheel_tokens(w: dict, user_id: int) -> int:
     return int(w["tokens"].get(str(user_id), 0))
 
 
+def _wheel_audit(w: dict, actor_id: int, target_id: int, delta: int, balance: int) -> None:
+    """Every token change made by a human is recorded, so a grant can be proven later."""
+    log = w.setdefault("audit", [])
+    log.append({
+        "at": round(time.time(), 3),
+        "by": int(actor_id),
+        "to": int(target_id),
+        "delta": int(delta),
+        "balance": int(balance),
+    })
+    if len(log) > 200:
+        del log[:-200]
+
+
 def _wheel_spins(w: dict, user_id: int) -> int:
     return int(w["spins"].get(str(user_id), 0))
 
@@ -5485,6 +5504,7 @@ async def spin_tokens(ctx: commands.Context, member: discord.Member, amount: int
         w["tokens"][str(member.id)] = new
     else:
         w["tokens"].pop(str(member.id), None)
+    _wheel_audit(w, ctx.author.id, member.id, amount, new)
     mark_dirty()
     verb = "gave" if amount > 0 else "took"
     await _wheel_reply(

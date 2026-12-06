@@ -1,16 +1,16 @@
 """Synergy content creators — people apply with a channel handle to become an approved
-creator. The owner accepts or declines. An accepted creator is handed to the comment
-bot (which starts commenting on their videos) and is paid one spin token for the wheel.
+creator. The owner accepts or declines. An accepted creator is paid one spin token for
+the wheel and handed to the channel verification service.
 
 Design notes
 ------------
 * The verification code is derived from the handle with the same FNV-1a scheme the
-  Synergy comment bot uses, so the code this bot shows always matches the one the
+  channel verifier uses, so the code this bot shows always matches the one the
   verifier expects. Knowing the code proves nothing on its own — only editing the
   channel description does.
-* On accept, the bot posts "<handle> <code>" into WELCOME_CHANNEL_ID. The comment
-  bot polls that channel, checks the code is live in the channel description, and
-  starts commenting. This bot never needs YouTube credentials.
+* On accept, the bot posts "<handle> <code>" into WELCOME_CHANNEL_ID. The verifier
+  polls that channel and checks the code is live in the channel description. This bot
+  never needs YouTube credentials.
 * Accepting also grants exactly one spin token through the wheel's audited grant
   helper, so creator payouts appear in the same trail as /spinwheel tokens.
 * State lives in applications.json next to bot.py (override with APPLICATIONS_FILE).
@@ -196,9 +196,8 @@ def attach(
                 f"**One step to prove it's yours:** paste this code at the end of your "
                 f"channel description in **YouTube Studio → Customisation → Basic info**:\n\n"
                 f"### `{code}`\n\n"
-                f"Then wait here. Once you're accepted as a **content creator**, Synergy starts "
-                f"leaving one short comment on each new video, you receive **1 spin token** for "
-                f"the wheel, and you can remove the code."
+                f"Then wait here. Once you're accepted as a **content creator** you receive "
+                f"**1 spin token** for the wheel, and you can remove the code."
             ),
         )
         embed.set_footer(text=f"Code checked against {clean} automatically • {_stamp()}")
@@ -275,7 +274,7 @@ def attach(
                 try:
                     await channel.send(
                         f"{handoff}\n*approved by {ctx.author} — code must be live in the "
-                        f"channel description before comments start*"
+                        f"channel description before the creator is activated*"
                     )
                     delivered = True
                 except Exception as exc:  # noqa: BLE001
@@ -284,10 +283,10 @@ def attach(
         embed = ok(
             f"**{app['handle']}** approved.\n"
             + (
-                "Handed to the comment bot in the welcome channel — it verifies the code, then "
-                "starts commenting on their videos."
+                "Handed to the welcome channel — the code is checked there before the creator "
+                "goes live."
                 if delivered
-                else "⚠️ `WELCOME_CHANNEL_ID` is not set, so the comment bot was not notified. "
+                else "⚠️ `WELCOME_CHANNEL_ID` is not set, so the verifier was not notified. "
                 f"Set it, or post this by hand: `{handoff}`"
             )
             + token_line,
@@ -301,9 +300,9 @@ def attach(
                 if user:
                     await user.send(
                         f"You're in! Your channel **{app['handle']}** is now an approved Synergy "
-                        f"**content creator**. Synergy will leave one short comment on each new "
-                        f"video, and **1 spin token** has been added to your balance — use "
-                        f"`/spinwheel spin` to try the wheel. You can remove the code now."
+                        f"**content creator**, and **1 spin token** has been added to your "
+                        f"balance — use `/spinwheel spin` to try the wheel. You can remove the "
+                        f"code now."
                     )
             except Exception:  # noqa: BLE001
                 pass

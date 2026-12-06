@@ -5514,10 +5514,11 @@ async def spin_tokens(ctx: commands.Context, member: discord.Member, amount: int
     )
 
 
-@spinwheel.command(name="list", description="List every reward on the wheel")
+# Open to everyone on purpose: no permission check, no role gate.
+@spinwheel.command(name="list", description="See every reward on the wheel")
 @commands.guild_only()
 async def spin_list(ctx: commands.Context) -> None:
-    """Every reward an admin has added, grouped by rarity."""
+    """Every reward on the wheel, grouped by rarity. Links are never shown here."""
     w = _wheel(ctx.guild.id)
     lines: list[str] = []
     for rarity in SPIN_RARITIES:
@@ -5526,8 +5527,8 @@ async def spin_list(ctx: commands.Context) -> None:
             continue
         lines.append(f"**{rarity['emoji']} {rarity['label']}**")
         for i, row in enumerate(rows, 1):
-            link = f" — [link]({row['url']})" if row.get("url") else ""
-            lines.append(f"`{i}.` {row['name']}{link}")
+            # Name only: a link is only ever revealed to the person who wins it.
+            lines.append(f"`{i}.` {row['name']}")
         lines.append("")
     if not lines:
         await _wheel_reply(ctx, info(f"No rewards yet. Admins: `{PREFIX}spinwheel add`.", "🎡 Empty wheel"))
@@ -5539,7 +5540,10 @@ async def spin_list(ctx: commands.Context) -> None:
         inline=False,
     )
     embed.set_footer(
-        text=f"Legendary needs {LEGENDARY_MIN_SPINS}+ spins · 1 token per spin · results are private"
+        text=(
+            f"Legendary needs {LEGENDARY_MIN_SPINS}+ spins · 1 token per spin · "
+            "links appear only to the winner"
+        )
     )
     await _wheel_reply(ctx, embed)
 

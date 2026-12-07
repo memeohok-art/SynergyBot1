@@ -94,6 +94,29 @@ DATA_FILE: str = os.getenv("DATA_FILE", "botdata.json")
 # How often pending changes are written to disk (seconds).
 AUTOSAVE_SECONDS: float = float(os.getenv("AUTOSAVE_SECONDS", "3") or 3)
 
+# Written every 20s while the bot is healthy; the hosting launcher restarts the
+# process when this goes stale, so a hung event loop cannot sit there silently.
+ALIVE_FILE: str = os.getenv("BOT_ALIVE_FILE", "bot.alive")
+BEACON_STARTED: float = time.time()
+
+
+@tasks.loop(seconds=20)
+async def alive_beacon() -> None:
+    try:
+        payload = {
+            "ts": round(time.time(), 3),
+            "ready": bool(bot.is_ready() and not bot.is_closed()),
+            "latency_ms": int((bot.latency or 0) * 1000),
+            "guilds": len(bot.guilds),
+            "uptime_s": int(time.time() - BEACON_STARTED),
+        }
+        tmp = ALIVE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, ALIVE_FILE)
+    except Exception:
+        pass
+
 COLOUR_OK = 0x2ECC71
 COLOUR_ERR = 0xE74C3C
 COLOUR_INFO = 0x3498DB
@@ -4897,6 +4920,27 @@ async def _resume_giveaway(gw: Giveaway) -> None:
     await _gw_timer(gw)
 
 
+@bot.command(name="botstats", aliases=["bs"])
+async def botstats(ctx: commands.Context) -> None:
+    """Live health snapshot: latency, guilds, uptime, wheel sizes."""
+    latency = int((bot.latency or 0) * 1000)
+    wheel_guilds = len(SPINWHEEL)
+    rewards = sum(len(rows) for w in SPINWHEEL.values() for rows in (w.get("rewards") or {}).values())
+    tokens = sum(sum(int(n) for n in (w.get("tokens") or {}).values()) for w in SPINWHEEL.values())
+    spins = sum(sum(int(n) for n in (w.get("spins") or {}).values()) for w in SPINWHEEL.values())
+    embed = info(
+        f"**Latency:** {latency} ms\n"
+        f"**Guilds:** {len(bot.guilds)} · **Members cached:** {sum(len(g.members) for g in bot.guilds)}\n"
+        f"**Uptime:** {fmt_duration(time.time() - BEACON_STARTED)}\n"
+        f"**Slash commands:** {len(bot.tree.get_commands())}/100\n\n"
+        f"**Wheel** — {rewards} reward(s) across {wheel_guilds} guild(s)\n"
+        f"**Tokens out:** {tokens:,} · **Spins:** {spins:,}",
+        "📊 Bot stats",
+    )
+    embed.set_footer(text=f"beacon: {ALIVE_FILE} · autosave every {AUTOSAVE_SECONDS:g}s")
+    await ctx.send(embed=embed)
+
+
 @bot.command(name="datainfo", aliases=["dbinfo"])
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
@@ -5013,6 +5057,9 @@ async def on_ready() -> None:
     cached = sum(len(g.members) for g in bot.guilds)
     print(f"Members intent: {'on' if bot.intents.members else 'off'} — {cached} member(s) cached")
     print("=" * 60)
+
+    if not alive_beacon.is_running():
+        alive_beacon.start()
 
     # Load saved warnings/giveaways and resume any timers
     await restore_state()
@@ -5154,12 +5201,43 @@ async def on_command_error(ctx: commands.Context, error: Exception) -> None:
     if isinstance(error, commands.NoPrivateMessage):
         await ctx.send(embed=err("That only works inside a server."))
         return
+    if isinstance(error, commands.MemberNotFound):
+        await ctx.send(
+            embed=err(f"I can't find **{error.argument}**. Mention them, or paste their user ID.")
+        )
+        return
+    if isinstance(error, commands.RoleNotFound):
+        await ctx.send(embed=err(f"No role called **{error.argument}** here — check the spelling."))
+        return
+    if isinstance(error, commands.ChannelNotFound):
+        await ctx.send(embed=err(f"No channel called **{error.argument}** here."))
+        return
     if isinstance(error, commands.CheckFailure):
         await ctx.send(embed=err("You can't use that here."))
         return
-    print(f"Unhandled error in {ctx.command}: {error!r}")
+    if isinstance(error, commands.CommandInvokeError) and error.original is not None:
+        error = error.original
+        if isinstance(error, discord.Forbidden):
+            await ctx.send(
+                embed=err("Discord refused that — I'm missing a permission or my role sits too low.")
+            )
+            return
+        if isinstance(error, discord.NotFound):
+            await ctx.send(embed=err("That message, member or channel no longer exists."))
+            return
+        if isinstance(error, discord.HTTPException):
+            await ctx.send(embed=err("Discord API hiccup — try again in a moment."))
+            return
+    # Unexpected: log with a short id so a report can be matched to this line.
+    ref = secrets.token_hex(3)
+    print(f"[{ref}] Unhandled error in {ctx.command}: {error!r}")
     try:
-        await ctx.send(embed=err(f"Something broke: `{error}`"))
+        await ctx.send(
+            embed=err(
+                f"Something went wrong on my side (ref `{ref}`). "
+                "It's been logged — try again, or tell an admin the reference."
+            )
+        )
     except Exception:
         pass
 
@@ -5598,7 +5676,7 @@ for _cmd in bot.commands:
 
 
 CATEGORIES: dict[str, list[str]] = {
-    "🔧 Core": ["help", "ping", "botinfo", "uptime", "invite", "membercount", "permcheck", "datainfo", "echoslash"],
+    "🔧 Core": ["help", "ping", "botinfo", "botstats", "uptime", "invite", "membercount", "permcheck", "datainfo", "echoslash"],
     "🛡 Moderation": [
         "ban", "unban", "kick", "softban", "timeout", "untimeout", "warn", "warnings",
         "clearwarnings", "purge", "slowmode", "lock", "unlock", "nuke",

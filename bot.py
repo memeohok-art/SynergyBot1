@@ -4634,7 +4634,7 @@ def _serialize() -> dict:
         "yt_current": YT_CURRENT,
         "msg_counts": MSG_COUNTS,
         "auction": AUCTION,
-        "greetings": {str(u): t for u, t in GREETED.items() if time.time() - t < 7 * 86400},
+        "greetings": {k: t for k, t in GREETED.items() if time.time() - t < 7 * 86400},
         "spinwheel": SPINWHEEL,
         "trades": {tid: t for tid, t in TRADES.items() if time.time() < t.get("expires", 0)},
         "tickets": {
@@ -4765,13 +4765,13 @@ async def restore_state() -> None:
         except Exception:
             continue
 
-    for uid, ts in (raw.get("greetings") or {}).items():
+    for key, ts in (raw.get("greetings") or {}).items():
         try:
             stamp = float(ts)
         except (TypeError, ValueError):
             continue
         if time.time() - stamp < 7 * 86400:
-            GREETED[int(uid)] = stamp
+            GREETED[str(key)] = stamp
 
     for key in ("yt_avatar", "yt_emoji"):
         SETTINGS.setdefault(key, {})
@@ -5187,55 +5187,181 @@ async def on_message(message: discord.Message) -> None:
 # A short "hi"/"hello" from a member gets a welcome back plus a staff ping, at
 # most once every 6 hours per person so it can never become spam.
 # ---------------------------------------------------------------------------
-GREETING_WORDS = {
-    "hi", "hii", "hiii", "hello", "helo", "hey", "heyy", "yo", "sup",
-    "greetings", "salam", "salaam", "hola", "heya",
-}
-GREETING_COOLDOWN = 6 * 3600
-GREETING_MAX_WORDS = 6
-GREETED: dict[int, float] = {}
+AUTO_REPLIES: list[dict] = [
+    {
+        "key": "greet",
+        "triggers": {"hi", "hii", "hello", "helo", "hey", "heyy", "yo", "sup", "hola",
+                     "salam", "salaam", "heya", "greetings", "good morning", "gm",
+                     "good evening"},
+        "reply": "\U0001F44B Welcome {user}!{staff}",
+        "cooldown": 6 * 3600,
+        "staff": True,
+        "max_words": 6,
+    },
+    {
+        "key": "thanks",
+        "triggers": {"thanks", "thank you", "ty", "thx", "appreciate it", "cheers"},
+        "reply": "Anytime, {user}! \U0001F64C",
+        "cooldown": 30 * 60,
+        "max_words": 6,
+    },
+    {
+        "key": "bye",
+        "triggers": {"bye", "goodbye", "cya", "see ya", "see you", "gn", "good night"},
+        "reply": "See you soon, {user}! \U0001F44B",
+        "cooldown": 30 * 60,
+        "max_words": 6,
+    },
+    {
+        "key": "howareyou",
+        "triggers": {"how are you", "hows it going", "how's it going", "how are u",
+                     "you good", "how you doing"},
+        "reply": "Running smooth and online \u2014 thanks for asking, {user}!",
+        "cooldown": 60 * 60,
+        "max_words": 8,
+    },
+    {
+        "key": "laugh",
+        "triggers": {"lol", "lmao", "rofl", "haha", "hahaha"},
+        "reply": "\U0001F602",
+        "cooldown": 15 * 60,
+        "max_words": 2,
+    },
+    {
+        "key": "rules",
+        "triggers": {"rules", "server rules", "read rules"},
+        "reply": "Check the rules channel, {user} \u2014 and {staff} can answer anything unclear.",
+        "cooldown": 60 * 60,
+        "staff": True,
+        "max_words": 6,
+    },
+    {
+        "key": "apply",
+        "triggers": {"how do i apply", "apply", "become a creator", "content creator"},
+        "reply": "Use `/apply <your channel>` to become a content creator, {user} \u2014 "
+                 "accepted creators get 1 spin token.",
+        "cooldown": 60 * 60,
+        "max_words": 8,
+    },
+    {
+        "key": "wheel",
+        "triggers": {"spin wheel", "how do i spin", "spinwheel", "how to spin"},
+        "reply": "`/spinwheel` shows your tokens and odds, `/spinwheel spin` uses one token, "
+                 "{user}.",
+        "cooldown": 60 * 60,
+        "max_words": 8,
+    },
+    {
+        "key": "tokens",
+        "triggers": {"how do i get tokens", "spin token", "spin tokens", "need tokens"},
+        "reply": "Spin tokens come from staff \u2014 ask {staff} for one, {user}.",
+        "cooldown": 60 * 60,
+        "staff": True,
+        "max_words": 8,
+    },
+    {
+        "key": "whoareyou",
+        "triggers": {"who are you", "what are you", "who made you", "who owns you"},
+        "reply": "I'm Synergy \u2014 moderation, giveaways and the prize wheel. Ask {staff} for anything human.",
+        "cooldown": 60 * 60,
+        "staff": True,
+        "max_words": 6,
+    },
+    {
+        "key": "gg",
+        "triggers": {"gg", "good game", "wp", "well played"},
+        "reply": "GG {user}! \U0001F3AE",
+        "cooldown": 10 * 60,
+        "max_words": 3,
+    },
+    {
+        "key": "brb",
+        "triggers": {"brb", "be right back", "afk"},
+        "reply": "No rush, {user} \u2014 see you in a bit.",
+        "cooldown": 10 * 60,
+        "max_words": 5,
+    },
+    {
+        "key": "nice",
+        "triggers": {"nice", "pog", "poggers", "lets go", "let's go"},
+        "reply": "\U0001F525",
+        "cooldown": 10 * 60,
+        "max_words": 3,
+    },
+    {
+        "key": "helpme",
+        "triggers": {"help", "need help", "anyone here", "can someone help"},
+        "reply": "{staff} \u2014 {user} needs a hand.",
+        "cooldown": 30 * 60,
+        "staff": True,
+        "max_words": 6,
+    },
+]
+
+GREETED: dict[str, float] = {}   # "<user>:<rule>" -> last reply timestamp
+
+
+def _auto_reply_for(content: str) -> tuple[Optional[dict], int]:
+    """First matching rule (by longest trigger) and the word count of the message."""
+    words = re.findall(r"[a-z']+", content.lower())
+    if not words:
+        return None, 0
+    joined = " ".join(words)
+    best: Optional[dict] = None
+    best_len = 0
+    for rule in AUTO_REPLIES:
+        if len(words) > rule["max_words"]:
+            continue
+        for trigger in rule["triggers"]:
+            t = trigger.lower()
+            if len(t.split()) == 1:
+                hit = t in words
+            else:
+                hit = t in joined
+            if hit and len(t) > best_len:
+                best, best_len = rule, len(t)
+    return best, len(words)
 
 
 @bot.listen("on_message")
-async def greet_newcomer(message: discord.Message) -> None:
+async def auto_reply(message: discord.Message) -> None:
     if message.author.bot or message.guild is None:
         return
     content = (message.content or "").strip()
     if not content or content.startswith(PREFIX):
         return
 
-    words = re.findall(r"[a-z]+", content.lower())
-    if not words or len(words) > GREETING_MAX_WORDS:
-        return
-    if not any(w in GREETING_WORDS for w in words):
+    rule, _ = _auto_reply_for(content)
+    if rule is None:
         return
 
     now = time.time()
-    if now - GREETED.get(message.author.id, 0.0) < GREETING_COOLDOWN:
+    key = f"{message.author.id}:{rule['key']}"
+    if now - GREETED.get(key, 0.0) < rule["cooldown"]:
         return
 
     role = message.guild.get_role(SUPPORT_ROLE_ID) if SUPPORT_ROLE_ID else None
     if role is not None and any(
         getattr(r, "id", None) == role.id for r in getattr(message.author, "roles", [])
     ):
-        return  # don't ping staff at staff
+        return  # never ping staff at staff
 
-    GREETED[message.author.id] = now
+    GREETED[key] = now
     mark_dirty()
 
-    text = f"👋 Welcome {message.author.mention}!"
-    if role is not None:
-        text += f" {role.mention} — a staff member will be with you shortly."
-
+    text = rule["reply"].format(
+        user=message.author.mention,
+        staff=f" {role.mention}" if rule.get("staff") and role is not None else "",
+    )
+    text = re.sub(r" {2,}", " ", text).strip()
     try:
         await message.reply(
             text,
             mention_author=False,
             allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False),
-            delete_after=None,
         )
     except Exception as exc:  # noqa: BLE001
-        print(f"Greeting reply failed: {exc}")
+        print(f"Auto-reply failed: {exc}")
 
 
 @bot.hybrid_command(name="echoslash")
@@ -5544,18 +5670,30 @@ async def spin_spin(ctx: commands.Context) -> None:
             message = await ctx.author.send(embed=frames[0])
         except discord.Forbidden:
             # Nothing was delivered, so refund the spin instead of eating the token.
-            w["tokens"][str(uid)] = tokens
-            w["spins"][str(uid)] = spins
-            if not spins:
-                w["spins"].pop(str(uid), None)
-            mark_dirty()
-            await ctx.send(
-                embed=err(
+            refunded = True
+            try:
+                w["tokens"][str(uid)] = tokens
+                w["spins"][str(uid)] = spins
+                if not spins:
+                    w["spins"].pop(str(uid), None)
+                mark_dirty()
+            except Exception as exc:  # noqa: BLE001
+                refunded = False
+                print(f"Token refund failed: {exc}")
+
+            if refunded:
+                note = (
                     "I can't DM you, and the wheel result must stay private — "
                     "your token was **refunded**. Enable DMs from server members and retry."
-                ),
-                delete_after=12,
-            )
+                )
+            else:
+                # Neither delivery nor refund worked: say so plainly, never silently.
+                note = (
+                    f"Your spin could not be delivered or refunded. Staff, please add a "
+                    f"token back to this member by hand. (Reward was **{reward['name']}**, "
+                    f"{rarity['label']}.)"
+                )
+            await ctx.send(embed=err(note), delete_after=20 if refunded else None)
             return
 
     delay = 0.18

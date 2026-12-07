@@ -5831,6 +5831,13 @@ async def spin_tokens(ctx: commands.Context, member: discord.Member, amount: int
             err("Only **@themasteroogway_** and **@matrexxx._.** can hand out spin tokens."),
         )
         return
+    if member.id == ctx.author.id:
+        # No self-granting, even for the two managers: it keeps the balance honest.
+        await _wheel_reply(
+            ctx,
+            err("You can't give yourself spin tokens — ask the other manager to grant them."),
+        )
+        return
     if amount == 0:
         await _wheel_reply(ctx, err("Amount can't be zero."))
         return

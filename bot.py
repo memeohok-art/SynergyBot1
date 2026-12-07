@@ -5543,9 +5543,18 @@ async def spin_spin(ctx: commands.Context) -> None:
         try:
             message = await ctx.author.send(embed=frames[0])
         except discord.Forbidden:
+            # Nothing was delivered, so refund the spin instead of eating the token.
+            w["tokens"][str(uid)] = tokens
+            w["spins"][str(uid)] = spins
+            if not spins:
+                w["spins"].pop(str(uid), None)
+            mark_dirty()
             await ctx.send(
-                embed=err("I can't DM you, so the spin would be public. Turn on DMs and retry."),
-                delete_after=10,
+                embed=err(
+                    "I can't DM you, and the wheel result must stay private — "
+                    "your token was **refunded**. Enable DMs from server members and retry."
+                ),
+                delete_after=12,
             )
             return
 
@@ -5559,11 +5568,39 @@ async def spin_spin(ctx: commands.Context) -> None:
             break
 
     link = reward.get("url") or ""
-    description = f"## {reward['name']}"
-    if link:
-        description += f"\n\n[🔗 Open your reward]({link})"
+    claim = (
+        f"[🔗 Open your reward]({link})"
+        if link
+        else "*No link attached — contact an admin to claim it.*"
+    )
+
+    # Deliver the reward privately by DM first; the channel reply only ever gets a
+    # receipt, so the link never depends on the ephemeral message being readable.
+    dm_sent = False
+    dm_embed = discord.Embed(
+        title=f"{rarity['emoji']} You won: {rarity['label']}",
+        description=f"## {reward['name']}\n\n{claim}",
+        color=rarity["color"],
+    )
+    dm_embed.set_footer(text=f"Spin #{new_spins} · {max(0, tokens - 1)} token(s) left")
+    try:
+        await ctx.author.send(embed=dm_embed)
+        dm_sent = True
+    except discord.Forbidden:
+        dm_sent = False
+    except Exception as exc:  # noqa: BLE001
+        print(f"Reward DM failed: {exc}")
+        dm_sent = False
+
+    if dm_sent:
+        description = (
+            f"## {reward['name']}\n\n📬 Sent to your DMs — check your inbox for the reward link."
+        )
     else:
-        description += "\n\n*No link attached — contact an admin to claim it.*"
+        description = (
+            f"## {reward['name']}\n\n{claim}\n\n"
+            "⚠️ I couldn't DM you (your DMs are closed) — this is your only copy."
+        )
 
     result = discord.Embed(
         title=f"{rarity['emoji']} {rarity['label']}!",

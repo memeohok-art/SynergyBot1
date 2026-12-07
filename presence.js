@@ -42,7 +42,7 @@ for (const [k, v] of Object.entries(DEFAULTS)) {
 // Default 340 sat below the old 350-minute job timeout; the proposed workflow
 // sets MAX_RUNTIME_MINUTES=352 against a 360-minute timeout.
 const MAX_RUNTIME_MS = Math.max(5, Number(process.env.MAX_RUNTIME_MINUTES || 340)) * 60 * 1000;
-const SLICE_MS = 20 * 60 * 1000;
+const SLICE_MS = 45 * 60 * 1000;   // bot autosaves every 3s, so a long slice is safe
 const VENV = '.venv';
 const PY = path.join(VENV, 'bin', 'python');
 const STATE_FILE = 'state.enc.json';
@@ -57,7 +57,11 @@ const HEARTBEAT_FILE = 'heartbeat.json';
 const HEARTBEAT_WRITE_MS = 30 * 1000;        // refresh the file on disk
 const HEARTBEAT_COMMIT_MS = 10 * 60 * 1000;  // publish it to the repo
 const FAST_RESTART_MS = 1000;                // bot died inside its slice
-const SLICE_RESTART_MS = 5000;               // planned 20-minute boundary
+const SLICE_RESTART_MS = 3000;               // planned slice boundary
+const ALIVE_FILE = 'bot.alive';              // written by bot.py every 20s
+const WATCH_EVERY_MS = 30 * 1000;
+const WATCH_STALE_S = 90;                    // beacon older than this = stalled
+const WATCH_MISSING_GRACE_MS = 4 * 60 * 1000; // allow a slow first login
 const startedAt = Date.now();
 
 let child = null;
@@ -487,6 +491,9 @@ function runBot(sliceMs) {
     const proc = spawn(PY, ['-u', 'bot.py'], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
     child = proc;
     let killTimer = null;
+    let stalledChecks = 0;
+    let watchdogKilled = false;   // our own kill is not a bot crash
+    try { fs.unlinkSync(ALIVE_FILE); } catch { /* no previous beacon */ }
     botState = 'running';
     lastBotStart = Date.now();
     writeHeartbeat();
@@ -501,10 +508,36 @@ function runBot(sliceMs) {
     }
 
     let settled = false;
+    // Watchdog: the process can be alive while the gateway or event loop is wedged.
+    // bot.py writes bot.alive every 20s; three unhealthy checks in a row = restart.
+    const watchdog = setInterval(() => {
+      if (settled) return;
+      let beacon = null;
+      try { beacon = JSON.parse(fs.readFileSync(ALIVE_FILE, 'utf8')); } catch { beacon = null; }
+      const ageS = beacon ? (Date.now() / 1000 - Number(beacon.ts || 0)) : Infinity;
+      const missing = !beacon && Date.now() - sliceStart > WATCH_MISSING_GRACE_MS;
+      const unhealthy = missing || (beacon && (!beacon.ready || ageS > WATCH_STALE_S));
+      stalledChecks = unhealthy ? stalledChecks + 1 : 0;
+      if (unhealthy) {
+        console.log(
+          `[${stamp()}] watchdog ${stalledChecks}/3 — ` +
+          (missing ? 'no beacon yet' : `beacon age ${ageS.toFixed(0)}s ready=${beacon.ready}`)
+        );
+      }
+      if (stalledChecks >= 3) {
+        stalledChecks = 0;
+        console.log(`[${stamp()}] watchdog: bot is stuck — killing it for a clean restart`);
+        writeDiagnostics('watchdog: bot stalled (beacon stale or not ready)', null, 'WATCHDOG', sliceMs);
+        watchdogKilled = true;
+        try { proc.kill('SIGKILL'); } catch { /* already gone */ }
+      }
+    }, WATCH_EVERY_MS);
+
     const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearInterval(watchdog);
       if (killTimer) clearTimeout(killTimer);
       if (child === proc) child = null;
       resolve(Date.now() - sliceStart);
@@ -528,7 +561,7 @@ function runBot(sliceMs) {
       lastExitSignal = signal;
       botState = sliceEnding || stopping ? 'restarting' : 'crashed';
       writeHeartbeat();
-      if (!stopping && !sliceEnding && code !== 0) {
+      if (!stopping && !sliceEnding && !watchdogKilled && code !== 0) {
         console.error('--- last bot output ---');
         console.error(botTail.slice(-25).join('\n') || '(none)');
         writeDiagnostics('bot exited non-zero', code, signal, sliceMs);

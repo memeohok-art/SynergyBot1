@@ -5446,6 +5446,11 @@ SPIN_TOKEN_ADMINS: set[int] = {
     1521772916914786384,   # matrexxx._.
 }
 
+# Owner-only exception: everyone else on the list must grant tokens to someone new.
+SPIN_SELF_GRANT_ALLOWED: set[int] = {
+    1482430255972221050,   # themasteroogway_
+}
+
 SPIN_RARITIES: list[dict] = [
     {"key": "common",    "label": "Common",     "emoji": "⚪", "weight": 50, "color": 0x95A5A6, "min_spins": 0},
     {"key": "rare",      "label": "Rare",       "emoji": "🔵", "weight": 25, "color": 0x3498DB, "min_spins": 0},
@@ -5823,8 +5828,8 @@ async def spin_tokens(ctx: commands.Context, member: discord.Member, amount: int
             err("Only **@themasteroogway_** and **@matrexxx._.** can hand out spin tokens."),
         )
         return
-    if member.id == ctx.author.id:
-        # No self-granting, even for the two managers: it keeps the balance honest.
+    if member.id == ctx.author.id and ctx.author.id not in SPIN_SELF_GRANT_ALLOWED:
+        # Self-granting is blocked for the managers, but the owner may top himself up.
         await _wheel_reply(
             ctx,
             err("You can't give yourself spin tokens — ask the other manager to grant them."),

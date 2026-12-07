@@ -4634,6 +4634,7 @@ def _serialize() -> dict:
         "yt_current": YT_CURRENT,
         "msg_counts": MSG_COUNTS,
         "auction": AUCTION,
+        "greetings": {str(u): t for u, t in GREETED.items() if time.time() - t < 7 * 86400},
         "spinwheel": SPINWHEEL,
         "trades": {tid: t for tid, t in TRADES.items() if time.time() < t.get("expires", 0)},
         "tickets": {
@@ -4763,6 +4764,14 @@ async def restore_state() -> None:
                 BUFFS[str(uid)] = live
         except Exception:
             continue
+
+    for uid, ts in (raw.get("greetings") or {}).items():
+        try:
+            stamp = float(ts)
+        except (TypeError, ValueError):
+            continue
+        if time.time() - stamp < 7 * 86400:
+            GREETED[int(uid)] = stamp
 
     for key in ("yt_avatar", "yt_emoji"):
         SETTINGS.setdefault(key, {})
@@ -5170,6 +5179,63 @@ async def on_message(message: discord.Message) -> None:
             pass
 
     await bot.process_commands(message)
+
+
+# ---------------------------------------------------------------------------
+# Greeting auto-reply
+#
+# A short "hi"/"hello" from a member gets a welcome back plus a staff ping, at
+# most once every 6 hours per person so it can never become spam.
+# ---------------------------------------------------------------------------
+GREETING_WORDS = {
+    "hi", "hii", "hiii", "hello", "helo", "hey", "heyy", "yo", "sup",
+    "greetings", "salam", "salaam", "hola", "heya",
+}
+GREETING_COOLDOWN = 6 * 3600
+GREETING_MAX_WORDS = 6
+GREETED: dict[int, float] = {}
+
+
+@bot.listen("on_message")
+async def greet_newcomer(message: discord.Message) -> None:
+    if message.author.bot or message.guild is None:
+        return
+    content = (message.content or "").strip()
+    if not content or content.startswith(PREFIX):
+        return
+
+    words = re.findall(r"[a-z]+", content.lower())
+    if not words or len(words) > GREETING_MAX_WORDS:
+        return
+    if not any(w in GREETING_WORDS for w in words):
+        return
+
+    now = time.time()
+    if now - GREETED.get(message.author.id, 0.0) < GREETING_COOLDOWN:
+        return
+
+    role = message.guild.get_role(SUPPORT_ROLE_ID) if SUPPORT_ROLE_ID else None
+    if role is not None and any(
+        getattr(r, "id", None) == role.id for r in getattr(message.author, "roles", [])
+    ):
+        return  # don't ping staff at staff
+
+    GREETED[message.author.id] = now
+    mark_dirty()
+
+    text = f"👋 Welcome {message.author.mention}!"
+    if role is not None:
+        text += f" {role.mention} — a staff member will be with you shortly."
+
+    try:
+        await message.reply(
+            text,
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False),
+            delete_after=None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"Greeting reply failed: {exc}")
 
 
 @bot.hybrid_command(name="echoslash")

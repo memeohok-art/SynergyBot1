@@ -5335,19 +5335,11 @@ async def auto_reply(message: discord.Message) -> None:
     if rule is None:
         return
 
-    now = time.time()
-    key = f"{message.author.id}:{rule['key']}"
-    if now - GREETED.get(key, 0.0) < rule["cooldown"]:
-        return
-
     role = message.guild.get_role(SUPPORT_ROLE_ID) if SUPPORT_ROLE_ID else None
     if role is not None and any(
         getattr(r, "id", None) == role.id for r in getattr(message.author, "roles", [])
     ):
         return  # never ping staff at staff
-
-    GREETED[key] = now
-    mark_dirty()
 
     text = rule["reply"].format(
         user=message.author.mention,

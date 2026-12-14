@@ -286,6 +286,30 @@ async def ping(ctx: commands.Context) -> None:
     )
 
 
+HELP_GROUP_ORDER = ("spinwheel", "fun", "eco", "market")
+HELP_POPULAR = (
+    ("spinwheel", "spin panel, tokens and odds"),
+    ("apply", "join the content team"),
+    ("ban", "remove a rule-breaker"),
+    ("ticketpanel", "post the support ticket panel"),
+    ("help", "details for one command"),
+)
+HELP_CHAR_BUDGET = 1980  # Discord shows 2000; leave a little headroom
+
+
+def _help_subcommand_block() -> str:
+    """One compact line per group, so `/spinwheel spin` is discoverable."""
+    lines = []
+    for name in HELP_GROUP_ORDER:
+        cmd = bot.get_command(name)
+        subs = getattr(cmd, "commands", None) or []
+        if not subs:
+            continue
+        joined = " · ".join(f"`{sub.name}`" for sub in subs)
+        lines.append(f"**{PREFIX}{name}** → {joined}")
+    return "\n".join(lines)[:1024]
+
+
 @bot.hybrid_command(name="help")
 async def help_cmd(ctx: commands.Context, *, command: Optional[str] = None) -> None:
     """Show every command, or details for one command."""
@@ -304,27 +328,75 @@ async def help_cmd(ctx: commands.Context, *, command: Optional[str] = None) -> N
         aliases = ", ".join(f"`{a}`" for a in cmd.aliases)
         if aliases:
             embed.add_field(name="Aliases", value=aliases, inline=False)
+        subs = getattr(cmd, "commands", None) or []
+        if subs:
+            embed.add_field(
+                name="Subcommands",
+                value=" ".join(f"`{sub.name}`" for sub in subs)[:1024],
+                inline=False,
+            )
+        while len(embed) > HELP_CHAR_BUDGET and len(embed.fields) > 1:
+            embed.remove_field(len(embed.fields) - 1)
+        if len(embed) > HELP_CHAR_BUDGET:
+            embed.description = (embed.description or "")[:1200]
         await ctx.send(embed=embed)
         return
 
-    embed = discord.Embed(
-        title="📖 Commands",
-        description=f"Prefix: `{PREFIX}`  •  `{len(bot.commands)}` commands  •  `{PREFIX}help <command>` for details",
-        colour=COLOUR_INFO,
+    popular = [
+        f"`{PREFIX}{name}` — {blurb}"
+        for name, blurb in HELP_POPULAR
+        if bot.get_command(name) is not None
+    ]
+    description = (
+        f"Prefix `{PREFIX}` · `{len(bot.commands)}` commands · "
+        f"`{PREFIX}help <command>` for details of one\n\n"
+        "**🚀 Popular**\n" + "\n".join(popular)
     )
+
+    fields: list[tuple[str, str]] = []
+    subs = _help_subcommand_block()
+    if subs:
+        fields.append(("🧭 Subcommands", subs))
     for category, names in CATEGORIES.items():
-        listed = []
-        for name in names:
-            cmd = bot.get_command(name)
-            if cmd is not None:
-                listed.append(f"`{name}`")
+        listed = [f"`{n}`" for n in names if bot.get_command(n) is not None]
         if listed:
-            embed.add_field(name=category, value=" ".join(listed), inline=False)
-    embed.set_footer(
-        text=f"Every command works as a slash command too  •  requested by {ctx.author}",
-        icon_url=ctx.author.display_avatar.url,
-    )
-    await ctx.send(embed=embed)
+            fields.append((category, " ".join(listed)[:1024]))
+
+    # Paginate instead of silently dropping categories: Discord caps one message
+    # at 2000 characters and 25 fields, so split the blocks across messages.
+    pages: list[tuple[str, list[tuple[str, str]]]] = []
+    index = 0
+    while index < len(fields):
+        page_desc = description if not pages else f"Prefix `{PREFIX}` · commands (continued)"
+        used = len(page_desc) + 60  # title, footer and message overhead
+        page_fields: list[tuple[str, str]] = []
+        while index < len(fields) and len(page_fields) < 25:
+            name, value = fields[index]
+            cost = len(name) + len(value) + 1
+            if page_fields and used + cost > 1700:
+                break
+            if cost > 1650:  # a single giant block still has to fit
+                value = value[: max(0, 1650 - len(name))]
+                cost = len(name) + len(value) + 1
+            page_fields.append((name, value))
+            used += cost
+            index += 1
+        pages.append((page_desc, page_fields))
+
+    for number, (page_desc, page_fields) in enumerate(pages, 1):
+        embed = discord.Embed(title="📖 Commands", description=page_desc, colour=COLOUR_INFO)
+        for name, value in page_fields:
+            embed.add_field(name=name, value=value, inline=False)
+        footer = f"Every command works as a slash command too  •  requested by {ctx.author}"
+        if len(pages) > 1:
+            footer = f"Page {number}/{len(pages)}  •  {footer}"
+        embed.set_footer(text=footer, icon_url=ctx.author.display_avatar.url)
+        # Belt and braces: never let an embed reach Discord oversized.
+        while len(embed) > HELP_CHAR_BUDGET and len(embed.fields) > 1:
+            embed.remove_field(len(embed.fields) - 1)
+        if len(embed) > HELP_CHAR_BUDGET:
+            embed.description = (embed.description or "")[:1200]
+        await ctx.send(embed=embed)
 
 
 @bot.hybrid_command(name="botinfo", aliases=["about"])

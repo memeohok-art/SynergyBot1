@@ -4,6 +4,9 @@ THEMASTEROOGWAY BOT
 ===================
 A single-file Discord bot: moderation, utility and fun commands.
 
+Slash layout: /passwheel holds the wheel group; /spin, /lucky, /pass and
+/dshop are top-level shortcuts for the four most-used actions.
+
 QUICK START
 -----------
 1. pip install -r requirements.txt

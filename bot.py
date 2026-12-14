@@ -4843,8 +4843,13 @@ async def restore_state() -> None:
     saved_board = (raw.get("settings") or {}).get("last_board_date")
     if isinstance(saved_board, dict):
         for gid, day in saved_board.items():
-            if isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-                SETTINGS["last_board_date"][str(gid)] = day
+            if not isinstance(day, str):
+                continue
+            try:
+                datetime.strptime(day, "%Y-%m-%d")
+            except ValueError:
+                continue
+            SETTINGS["last_board_date"][str(gid)] = day
 
     # --- champions: {gid: {period, user_id}} ---
     for kind, key_name in (("weekly", "champion_weekly"), ("monthly", "champion_monthly")):
@@ -4889,11 +4894,15 @@ async def restore_state() -> None:
         for gid, rows in saved_last.items():
             if not isinstance(rows, dict):
                 continue
-            clean = {
-                str(uid): day
-                for uid, day in rows.items()
-                if isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)
-            }
+            clean = {}
+            for uid, day in rows.items():
+                if not isinstance(day, str):
+                    continue
+                try:
+                    datetime.strptime(day, "%Y-%m-%d")
+                except ValueError:
+                    continue
+                clean[str(uid)] = day
             if clean:
                 ARRIVAL_LAST[str(gid)] = clean
 

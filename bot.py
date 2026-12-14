@@ -321,7 +321,7 @@ async def help_cmd(ctx: commands.Context, *, command: Optional[str] = None) -> N
         if listed:
             embed.add_field(name=category, value=" ".join(listed), inline=False)
     embed.set_footer(
-        text=f"Every command works as a slash command too  •  requested by {ctx.author}",
+        text=f"Most commands work as slash too · 📣 announcements are prefix-only · requested by {ctx.author}",
         icon_url=ctx.author.display_avatar.url,
     )
     await ctx.send(embed=embed)
@@ -3843,7 +3843,14 @@ YOUTUBERS: list[dict] = [
 ]
 YT_BY_ID = {y["id"]: y for y in YOUTUBERS}
 
-SETTINGS: dict = {"autorole": {}, "yt_channel": {}}   # guild id -> role id / channel id
+SETTINGS: dict = {
+    "autorole": {},
+    "yt_channel": {},
+    # !dailyping per guild: {gid: {time, tz, enabled, channel}}
+    "dailyping": {},
+    # last calendar date (YYYY-MM-DD) the daily board was posted, per guild
+    "last_board_date": {},
+}   # guild id -> role id / channel id
 COLLECTIONS: dict[str, dict[str, int]] = {}          # user id -> {youtuber id: ts}
 MSG_COUNTS: dict[str, int] = {}                      # guild id -> messages seen
 YT_CURRENT: dict = {"id": "", "channel_id": 0, "spawned_at": 0.0}
@@ -4586,6 +4593,16 @@ _last_save = 0.0
 _restored = False
 _save_errors = 0
 
+# --- restart-proof state for the daily board, champions and arrivals ---------
+# weekly/monthly: {gid: {"period": "2026-W50", "user_id": 123}}
+CHAMPIONS: dict[str, dict] = {"weekly": {}, "monthly": {}}
+# {gid: {role_id: "ANSI announcement text"}}
+ARRIVAL_ROLES: dict[str, dict[str, str]] = {}
+# {gid: {user_id: "YYYY-MM-DD"}} — last day each member was announced
+ARRIVAL_LAST: dict[str, dict[str, str]] = {}
+# Diamond shop purchases: {gid: {uid: {"roles": ["VIP"], "flair": true}}}
+SHOP_OWNED: dict[str, dict[str, dict]] = {}
+
 
 def mark_dirty() -> None:
     """Queue a save; the background flusher writes it within a few seconds."""
@@ -4637,6 +4654,11 @@ def _serialize() -> dict:
         "greetings": {k: t for k, t in GREETED.items() if time.time() - t < 7 * 86400},
         "spinwheel": SPINWHEEL,
         "lucky": LUCKY,
+        "champion_weekly": CHAMPIONS["weekly"],
+        "champion_monthly": CHAMPIONS["monthly"],
+        "arrival_roles": ARRIVAL_ROLES,
+        "arrival_last": ARRIVAL_LAST,
+        "shop_owned": SHOP_OWNED,
         "trades": {tid: t for tid, t in TRADES.items() if time.time() < t.get("expires", 0)},
         "tickets": {
             str(t.channel_id): {
@@ -4786,6 +4808,117 @@ async def restore_state() -> None:
                 dest[str(gid)] = int(val)
             except (TypeError, ValueError):
                 continue
+
+    # --- daily ping settings + last-posted dates (defensive: bad rows skipped) ---
+    SETTINGS.setdefault("dailyping", {})
+    saved_ping = (raw.get("settings") or {}).get("dailyping")
+    if isinstance(saved_ping, dict):
+        for gid, cfg in saved_ping.items():
+            if not isinstance(cfg, dict):
+                continue
+            try:
+                gid_key = str(int(gid))
+            except (TypeError, ValueError):
+                continue
+            value = str(cfg.get("time", "12:00") or "12:00")
+            if not re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", value):
+                value = "12:00"
+            hh, mm = (int(p) for p in value.split(":"))
+            value = f"{hh:02d}:{mm:02d}"
+            tz_name = str(cfg.get("tz") or "Asia/Dubai")
+            if not _valid_timezone(tz_name):
+                tz_name = "Asia/Dubai"
+            try:
+                channel_id = int(cfg.get("channel", 0) or 0)
+            except (TypeError, ValueError):
+                channel_id = 0
+            SETTINGS["dailyping"][gid_key] = {
+                "time": value,
+                "tz": tz_name,
+                "enabled": bool(cfg.get("enabled", True)),
+                "channel": channel_id,
+            }
+
+    SETTINGS.setdefault("last_board_date", {})
+    saved_board = (raw.get("settings") or {}).get("last_board_date")
+    if isinstance(saved_board, dict):
+        for gid, day in saved_board.items():
+            if isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                SETTINGS["last_board_date"][str(gid)] = day
+
+    # --- champions: {gid: {period, user_id}} ---
+    for kind, key_name in (("weekly", "champion_weekly"), ("monthly", "champion_monthly")):
+        saved_champs = raw.get(key_name)
+        if not isinstance(saved_champs, dict):
+            continue
+        CHAMPIONS[kind] = {}
+        for gid, row in saved_champs.items():
+            if not isinstance(row, dict):
+                continue
+            period = row.get("period")
+            if not isinstance(period, str) or not period:
+                continue
+            try:
+                CHAMPIONS[kind][str(gid)] = {
+                    "period": period[:20],
+                    "user_id": int(row.get("user_id", 0) or 0),
+                }
+            except (TypeError, ValueError):
+                continue
+
+    # --- arrival role -> text map and per-user last-announced date ---
+    saved_map = raw.get("arrival_roles")
+    if isinstance(saved_map, dict):
+        ARRIVAL_ROLES.clear()
+        for gid, rows in saved_map.items():
+            if not isinstance(rows, dict):
+                continue
+            clean = {}
+            for rid, text in rows.items():
+                if isinstance(text, str) and text.strip():
+                    try:
+                        clean[str(int(rid))] = text.strip()[:200]
+                    except (TypeError, ValueError):
+                        continue
+            if clean:
+                ARRIVAL_ROLES[str(gid)] = clean
+
+    saved_last = raw.get("arrival_last")
+    if isinstance(saved_last, dict):
+        ARRIVAL_LAST.clear()
+        for gid, rows in saved_last.items():
+            if not isinstance(rows, dict):
+                continue
+            clean = {
+                str(uid): day
+                for uid, day in rows.items()
+                if isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)
+            }
+            if clean:
+                ARRIVAL_LAST[str(gid)] = clean
+
+    # --- diamond shop purchases (owned roles / flair) ---
+    saved_shop = raw.get("shop_owned")
+    if isinstance(saved_shop, dict):
+        SHOP_OWNED.clear()
+        for gid, users in saved_shop.items():
+            if not isinstance(users, dict):
+                continue
+            clean_users = {}
+            for uid, row in users.items():
+                if not isinstance(row, dict):
+                    continue
+                roles = row.get("roles") or []
+                if not isinstance(roles, list):
+                    roles = []
+                clean = {
+                    "roles": [str(r)[:50] for r in roles if isinstance(r, str) and r][:20],
+                    "flair": bool(row.get("flair", False)),
+                }
+                if clean["roles"] or clean["flair"]:
+                    clean_users[str(uid)] = clean
+            if clean_users:
+                SHOP_OWNED[str(gid)] = clean_users
 
     for uid, cols in (raw.get("collections") or {}).items():
         try:
@@ -5101,14 +5234,26 @@ async def permcheck(ctx: commands.Context) -> None:
 # 10. EVENTS
 # ===========================================================================
 
+_WHEEL_PANEL_REGISTERED = False
+
+
 @bot.event
 async def on_ready() -> None:
+    global _WHEEL_PANEL_REGISTERED
     # Re-attach the persistent buttons so they keep working after a restart
     for view in (GiveawayView(), TicketPanelView(), TicketCloseView()):
         try:
             bot.add_view(view)
         except Exception as exc:
             print(f"Could not register view: {exc}")
+    # The wheel panel outlives the process: register it exactly once per process.
+    if not _WHEEL_PANEL_REGISTERED:
+        try:
+            bot.add_view(WheelPanelView())
+            _WHEEL_PANEL_REGISTERED = True
+            print("Wheel panel view registered (buttons survive restarts).")
+        except Exception as exc:
+            print(f"Could not register wheel panel view: {exc}")
     print("=" * 60)
     print(f"Logged in as {bot.user} (id: {getattr(bot.user, 'id', '?')})")
     print(f"Prefix: {PREFIX}   Commands loaded: {len(bot.commands)}")
@@ -5123,6 +5268,11 @@ async def on_ready() -> None:
 
     # Load saved warnings/giveaways and resume any timers
     await restore_state()
+
+    # Daily board + champion roles start only after state is restored, so the
+    # first tick can never post before last_board_date is known.
+    if not daily_pulse.is_running():
+        daily_pulse.start()
 
     # Settle any auction that finished while the bot was offline
     try:
@@ -5229,6 +5379,10 @@ async def on_message(message: discord.Message) -> None:
         except Exception:
             pass
 
+    # First message of the day from an announced role → one red ANSI line.
+    if message.guild is not None:
+        await _arrival_announce(message)
+
     await bot.process_commands(message)
 
 
@@ -5297,7 +5451,7 @@ AUTO_REPLIES: list[dict] = [
     {
         "key": "wheel",
         "triggers": {"spin wheel", "how do i spin", "spinwheel", "how to spin"},
-        "reply": "`/spinwheel` shows your tokens and odds, `/spinwheel spin` uses one token, "
+        "reply": "`/passwheel` shows your tokens and odds, `/passwheel spin` uses one token, "
                  "{user}.",
         "cooldown": 60 * 60,
         "max_words": 8,
@@ -5557,7 +5711,7 @@ def _wheel_audit(w: dict, actor_id: int, target_id: int, delta: int, balance: in
 def _grant_spin_token(user_id: int, guild_id: int, actor_id: int, amount: int = 1) -> int:
     """Add tokens outside the command surface (e.g. accepting a content creator).
 
-    Every caller lands in the same audit trail as /spinwheel tokens, so a grant is
+    Every caller lands in the same audit trail as /passwheel tokens, so a grant is
     always attributable even when it was triggered by another command.
     """
     w = _wheel(guild_id)
@@ -5669,8 +5823,192 @@ async def _wheel_reply(ctx: commands.Context, embed: discord.Embed, *, ephemeral
         )
 
 
+# ---------------------------------------------------------------------------
+# Persistent interactive panel
+#
+# Design choice (documented here on purpose): the panel message is SHARED and
+# carries no per-user state, so it keeps working after any number of 45-minute
+# restarts. The owner id is recorded in the embed footer for accountability,
+# but every presser acts on THEIR OWN data: pressing Spin spends the presser's
+# own token and draws for them. This avoids storing per-user state inside a
+# process that dies constantly, and means one panel serves the whole server.
+# A panel whose message was deleted simply stops existing; every handler also
+# tolerates a missing interaction.message and never crashes the bot.
+# ---------------------------------------------------------------------------
+
+
+def _wheel_result_embed(result: dict) -> discord.Embed:
+    """The private final card shown after a panel-button spin."""
+    rarity = result["rarity"]
+    reward = result["reward"]
+    link = reward.get("url") or ""
+    claim = f"[🔗 Open your reward]({link})" if link else "*No link attached — contact an admin to claim it.*"
+    embed = discord.Embed(
+        title=f"{rarity['emoji']} {rarity['label']}!",
+        description=(
+            f"## {reward['name']}\n\n{claim}\n\n"
+            "🔒 Only you can see this — the reward has left the wheel."
+        ),
+        color=rarity["color"],
+    )
+    embed.add_field(name="Spin", value=f"#{int(result['new_spins'])}")
+    embed.add_field(name="Tokens left", value=str(int(result["tokens_left"])))
+    remaining = max(0, LEGENDARY_MIN_SPINS - int(result["new_spins"]))
+    embed.set_footer(
+        text=(
+            f"Legendary unlocks in {remaining} more spin(s)"
+            if remaining
+            else "Legendary is unlocked"
+        )
+    )
+    return embed
+
+
+def _wheel_panel_embed(guild_id: int, owner_id: int) -> discord.Embed:
+    w = _wheel(guild_id)
+    stocked = sum(len(w["rewards"].get(r["key"]) or []) for r in SPIN_RARITIES)
+    embed = info(
+        "Press a button below — every presser sees and spins with **their own** "
+        "tokens, so one panel works for the whole server.\n\n"
+        f"🎟 **Spin** — spend one token\n"
+        "📊 **Stats** — your spins, tokens, 💎 diamonds and legendary progress\n"
+        "🎁 **Rewards** — what is on the wheel right now\n"
+        "🎯 **Odds** — your current draw chances\n\n"
+        f"Rewards stocked: **{stocked}** · Legendary unlocks at "
+        f"**{LEGENDARY_MIN_SPINS}** spins.",
+        "🎡 The Wheel — interactive panel",
+    )
+    embed.set_footer(text=f"owner:{int(owner_id)} · panel survives restarts")
+    return embed
+
+
+class WheelPanelView(discord.ui.View):
+    """Persistent wheel panel (timeout=None, stable custom_ids).
+
+    Registered once at startup with ``bot.add_view``. Holds no per-user data:
+    every click re-reads module state and acts on ``interaction.user`` only.
+    See the design note above for why the panel is intentionally shared.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Spin", emoji="🎟", style=discord.ButtonStyle.success,
+                       custom_id="wheel:spin")
+    async def spin(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        try:
+            if interaction.guild is None or interaction.user is None:
+                await interaction.response.send_message(
+                    "This panel only works inside a server.", ephemeral=True
+                )
+                return
+            result, reason = _wheel_spin_state(interaction.guild.id, interaction.user.id)
+            if result is None:
+                await interaction.response.send_message(
+                    embed=err(reason or "Nothing was spun — your token wasn't used."), ephemeral=True
+                )
+                return
+            embed = _wheel_result_embed(result)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            # Best-effort DM copy, exactly like the command version.
+            try:
+                await interaction.user.send(embed=embed)
+            except Exception:
+                pass
+        except discord.NotFound:
+            # Message/panel deleted mid-click: nothing to do, never crash.
+            return
+        except Exception as exc:  # noqa: BLE001
+            print(f"Wheel panel spin failed: {exc!r}")
+            try:
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        "The wheel hiccuped — your token was not used. Try again.", ephemeral=True
+                    )
+            except Exception:
+                pass
+
+    @discord.ui.button(label="Stats", emoji="📊", style=discord.ButtonStyle.primary,
+                       custom_id="wheel:stats")
+    async def stats(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        try:
+            if interaction.guild is None:
+                return await interaction.response.send_message(
+                    "This panel only works inside a server.", ephemeral=True
+                )
+            w = _wheel(interaction.guild.id)
+            uid = interaction.user.id
+            spins = _wheel_spins(w, uid)
+            tokens = _wheel_tokens(w, uid)
+            remaining = max(0, LEGENDARY_MIN_SPINS - spins)
+            lucky = _lucky(interaction.guild.id)["users"].get(str(uid)) or {"level": 1, "diamonds": 0}
+            embed = info(
+                f"**Spins:** {spins}\n**Tokens:** {tokens}\n"
+                f"**Lucky pass:** Lv **{int(lucky.get('level', 1))}** · "
+                f"💎 **{int(lucky.get('diamonds', 0))}** · {_coins(_eco(uid)['bal'])}\n"
+                f"**Legendary:** " + ("unlocked ✅" if remaining == 0 else f"{remaining} more spin(s) 🔒"),
+                f"📊 {interaction.user.display_name}",
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Wheel panel stats failed: {exc!r}")
+
+    @discord.ui.button(label="Rewards", emoji="🎁", style=discord.ButtonStyle.secondary,
+                       custom_id="wheel:rewards")
+    async def rewards(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        try:
+            if interaction.guild is None:
+                return await interaction.response.send_message(
+                    "This panel only works inside a server.", ephemeral=True
+                )
+            w = _wheel(interaction.guild.id)
+            lines: list[str] = []
+            for rarity in SPIN_RARITIES:
+                rows = w["rewards"].get(rarity["key"]) or []
+                if not rows:
+                    continue
+                lines.append(f"**{rarity['emoji']} {rarity['label']}**")
+                lines.extend(f"`{i}.` {row['name']}" for i, row in enumerate(rows, 1))
+                lines.append("")
+            if not lines:
+                await interaction.response.send_message(
+                    embed=info(f"The wheel is empty. Admins: `{PREFIX}spinwheel add`.", "🎁 Rewards"),
+                    ephemeral=True,
+                )
+                return
+            embed = info("\n".join(lines)[:3900], "🎁 Wheel rewards")
+            embed.set_footer(text="Links are only ever shown to the winner")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Wheel panel rewards failed: {exc!r}")
+
+    @discord.ui.button(label="Odds", emoji="🎯", style=discord.ButtonStyle.secondary,
+                       custom_id="wheel:odds")
+    async def odds(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        try:
+            if interaction.guild is None:
+                return await interaction.response.send_message(
+                    "This panel only works inside a server.", ephemeral=True
+                )
+            w = _wheel(interaction.guild.id)
+            uid = interaction.user.id
+            spins = _wheel_spins(w, uid)
+            pool = _wheel_pool(w, spins)
+            locked = [r for r in SPIN_RARITIES if spins < r["min_spins"] and w["rewards"].get(r["key"])]
+            note = ""
+            if locked:
+                note = "\n\n🔒 " + ", ".join(
+                    f"**{r['label']}** at {r['min_spins']} spins" for r in locked
+                )
+            embed = info(f"{_wheel_odds(pool)}{note}", f"🎯 {interaction.user.display_name}'s odds")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Wheel panel odds failed: {exc!r}")
+
+
 @bot.hybrid_group(
-    name="spinwheel",
+    name="passwheel",
+    aliases=["spinwheel"],
     description="Spin the wheel for a reward (needs a spin token)",
     invoke_without_command=True,
 )
@@ -5703,39 +6041,37 @@ async def spinwheel(ctx: commands.Context) -> None:
     await _wheel_reply(ctx, embed)
 
 
-@spinwheel.command(name="spin", description="Spend one token and spin the wheel")
-@commands.guild_only()
-async def spin_spin(ctx: commands.Context) -> None:
-    """Burn one token, spin, and show the reward to nobody else."""
-    w = _wheel(ctx.guild.id)
-    uid = ctx.author.id
-    tokens = _wheel_tokens(w, uid)
-    spins = _wheel_spins(w, uid)
+
+def _wheel_spin_state(guild_id: int, user_id: int) -> tuple[Optional[dict], Optional[str]]:
+    """Burn one token and draw a reward, mutating the shared wheel state.
+
+    Shared by the slash/prefix `spin` command and the persistent panel button,
+    so both paths enforce exactly the same rules: the token is spent before the
+    wheel moves, the drawn prize is consumed from its slot, and an emptied
+    rarity drops out of the pool. Returns `(result, error_message)`.
+    """
+    w = _wheel(guild_id)
+    tokens = _wheel_tokens(w, user_id)
+    spins = _wheel_spins(w, user_id)
 
     if tokens <= 0:
-        await _wheel_reply(
-            ctx,
-            err(f"You have **no spin tokens**. Ask an admin for one with `{PREFIX}spinwheel tokens`."),
+        return None, (
+            f"You have **no spin tokens**. Ask an admin for one with `{PREFIX}spinwheel tokens`."
         )
-        return
 
     pool = _wheel_pool(w, spins)
     if not pool:
-        await _wheel_reply(
-            ctx,
-            err(_no_pool_reason(w, spins)),
-        )
-        return
+        return None, _no_pool_reason(w, spins)
+
+    reel = [r["label"] for r, _ in pool]
 
     # Token is spent before the wheel moves, so a crash can never give a free spin.
-    w["tokens"][str(uid)] = tokens - 1
-    if w["tokens"][str(uid)] <= 0:
-        w["tokens"].pop(str(uid), None)
-    w["spins"][str(uid)] = spins + 1
-    mark_dirty()
+    w["tokens"][str(user_id)] = tokens - 1
+    if w["tokens"][str(user_id)] <= 0:
+        w["tokens"].pop(str(user_id), None)
+    w["spins"][str(user_id)] = spins + 1
 
     rarity, reward, slot = _wheel_pick(pool)
-    new_spins = spins + 1
 
     # The prize leaves the pool: only this one entry, even if its rarity still has
     # other rewards. An emptied rarity drops out of the odds automatically.
@@ -5746,7 +6082,35 @@ async def spin_spin(ctx: commands.Context) -> None:
         w["rewards"].pop(rarity["key"], None)
     mark_dirty()
 
-    reel = [r["label"] for r, _ in pool]
+    return {
+        "rarity": rarity,
+        "reward": reward,
+        "reel": reel,
+        "new_spins": spins + 1,
+        "tokens_before": tokens,
+        "spins_before": spins,
+        "tokens_left": max(0, tokens - 1),
+    }, None
+
+
+@spinwheel.command(name="spin", description="Spend one token and spin the wheel")
+@commands.guild_only()
+async def spin_spin(ctx: commands.Context) -> None:
+    """Burn one token, spin, and show the reward to nobody else."""
+    result, reason = _wheel_spin_state(ctx.guild.id, ctx.author.id)
+    if result is None:
+        await _wheel_reply(ctx, err(reason or "Nothing was spun — your token wasn't used."))
+        return
+
+    w = _wheel(ctx.guild.id)
+    uid = ctx.author.id
+    tokens = int(result["tokens_before"])
+    spins = int(result["spins_before"])
+    rarity = result["rarity"]
+    reward = result["reward"]
+    new_spins = int(result["new_spins"])
+    reel = result["reel"]
+
     frames = [_wheel_frame(reel[i % len(reel)], i) for i in range(8)]
     frames.append(_wheel_frame(rarity["label"], 8))
 
@@ -6005,6 +6369,19 @@ async def spin_stats(ctx: commands.Context, member: Optional[discord.Member] = N
     await _wheel_reply(ctx, embed)
 
 
+@spinwheel.command(name="panel", description="Post the persistent interactive wheel panel (admin)")
+@commands.guild_only()
+@commands.has_permissions(manage_guild=True)
+async def spin_panel(ctx: commands.Context) -> None:
+    """Post a panel whose buttons keep working across every bot restart.
+
+    The panel is shared: each presser spins with their own tokens and sees
+    their own stats. The owner id is stored in the embed footer for the record.
+    """
+    embed = _wheel_panel_embed(ctx.guild.id, ctx.author.id)
+    await ctx.send(embed=embed, view=WheelPanelView())
+
+
 # ===========================================================================
 # 7g. LUCKY WHEEL + PASS  (coins from the economy, diamonds from LUCKY)
 # ===========================================================================
@@ -6225,7 +6602,7 @@ async def spin_pass(ctx: commands.Context) -> None:
         f"**Next level:** {PASS_XP_PER_LEVEL - into} XP → +{PASS_LEVEL_COINS} coins, "
         f"+{PASS_LEVEL_DIAMONDS} diamonds",
         f"**Lucky spins:** {int(rec['lucky_spins'])}",
-        f"**Diamonds:** 💎 {int(rec['diamonds']):,}",
+        f"**💎 Diamonds:** {int(rec['diamonds']):,}",
         f"**Coins:** {_coins(int(_eco(uid).get('bal', 0)))}",
         "",
         f"**Next milestone — Level {milestone}:** 🎟 1 spin token "
@@ -6234,6 +6611,744 @@ async def spin_pass(ctx: commands.Context) -> None:
     embed = info("\n".join(lines), "🎟 Lucky pass")
     embed.set_footer(text=f"{LUCKY_LABEL} · 1 level per {PASS_XP_PER_LEVEL} XP · token every {PASS_TOKEN_EVERY} levels")
     await _lucky_reply(ctx, embed)
+
+
+# ===========================================================================
+# 7h. DAILY BOARD · CHAMPIONS · ARRIVALS · DIAMOND SHOP
+#
+# Everything here is written with the 45-minute restart in mind: every piece of
+# state lives in a module dict that _serialize()/restore_state() round-trip.
+# ===========================================================================
+
+DAILY_DEFAULT_TIME = "12:00"
+DAILY_DEFAULT_TZ = "Asia/Dubai"
+CHAMPION_CHECK_SECONDS = 600.0
+CHAMPION_WEEKLY_NAME = "WEEKLY CHAMPION"
+CHAMPION_MONTHLY_NAME = "MONTHLY CHAMPION"
+WEEKLY_COLOUR = 0x00E5FF
+MONTHLY_COLOUR = 0xFFD700
+
+_last_champion_check = 0.0
+
+
+# --------------------------------------------------------------- time helpers
+
+def _valid_timezone(name: str) -> bool:
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(name)
+        return True
+    except Exception:
+        # zoneinfo/database can be absent (e.g. Windows) — the default is fixed.
+        return name in (DAILY_DEFAULT_TZ, "UTC")
+
+
+def _zone(name: str):
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:
+        if name == DAILY_DEFAULT_TZ:
+            return timezone(timedelta(hours=4))  # Dubai has no DST
+        return timezone.utc
+
+
+def _guild_ping_cfg(guild_id: int) -> dict:
+    """Per-guild ping config, defaulting to ON at 12:00 Asia/Dubai.
+
+    An explicit `!dailyping off` persists `enabled: False`, so a missing row is
+    the only case that falls back to the default schedule.
+    """
+    defaults = {"time": DAILY_DEFAULT_TIME, "tz": DAILY_DEFAULT_TZ,
+                "enabled": True, "channel": 0}
+    cfg = (SETTINGS.get("dailyping") or {}).get(str(guild_id))
+    if not isinstance(cfg, dict):
+        return defaults
+    defaults.update(cfg)
+    return defaults
+
+
+def _guild_tz_name(guild_id: int) -> str:
+    name = str(_guild_ping_cfg(guild_id).get("tz") or DAILY_DEFAULT_TZ)
+    return name if _valid_timezone(name) else DAILY_DEFAULT_TZ
+
+
+def _local_now(guild_id: int, now: Optional[float] = None) -> datetime:
+    return datetime.fromtimestamp(
+        time.time() if now is None else float(now), tz=_zone(_guild_tz_name(guild_id))
+    )
+
+
+# ------------------------------------------------------------------ score/board
+
+def _score(user_id: int, guild_id: int) -> int:
+    """Canonical score = token-wheel spins × 10 + lucky pass level × 100 + coins ÷ 10.
+
+    Only state that already exists is counted. Absent rows mean zero — we never
+    call _eco()/_lucky_user() here, because both would create a fresh default
+    wallet/level and hand every stranger a non-zero score.
+    """
+    try:
+        gid = str(guild_id)
+        w = SPINWHEEL.get(gid) or {}
+        spins = int((w.get("spins") or {}).get(str(user_id), 0) or 0)
+        lucky = ((LUCKY.get(gid) or {}).get("users") or {}).get(str(user_id)) or {}
+        level = int(lucky.get("level", 0) or 0) if lucky else 0
+        coins = int((ECONOMY.get(str(user_id)) or {}).get("bal", 0) or 0)
+        return max(0, spins) * 10 + max(0, level) * 100 + max(0, coins) // 10
+    except Exception:
+        return 0
+
+
+def _score_candidates(guild_id: int) -> set[int]:
+    """Only users with real recorded activity can appear on the board."""
+    gid = str(guild_id)
+    ids: set[int] = set()
+    w = SPINWHEEL.get(gid) or {}
+    for uid in (w.get("spins") or {}):
+        try:
+            ids.add(int(uid))
+        except (TypeError, ValueError):
+            continue
+    for uid in ((LUCKY.get(gid) or {}).get("users") or {}):
+        try:
+            ids.add(int(uid))
+        except (TypeError, ValueError):
+            continue
+    for uid in ECONOMY:
+        try:
+            ids.add(int(uid))
+        except (TypeError, ValueError):
+            continue
+    return ids
+
+
+def _leaderboard(guild_id: int, limit: int = 10) -> list[tuple[int, int]]:
+    rows = [(uid, _score(uid, guild_id)) for uid in _score_candidates(guild_id)]
+    rows = [row for row in rows if row[1] > 0]
+    rows.sort(key=lambda row: (-row[1], row[0]))
+    return rows[:max(1, int(limit))]
+
+
+def _board_channel(guild: discord.Guild, cfg: dict):
+    """Configured channel → configured announcement channel → system → first usable."""
+    candidates = []
+    try:
+        if int(cfg.get("channel") or 0):
+            candidates.append(guild.get_channel(int(cfg["channel"])))
+    except (TypeError, ValueError):
+        pass
+    try:
+        yt = (SETTINGS.get("yt_channel") or {}).get(str(guild.id))
+        if yt:
+            candidates.append(guild.get_channel(int(yt)))
+    except (TypeError, ValueError):
+        pass
+    candidates.append(getattr(guild, "system_channel", None))
+    for channel in candidates:
+        if channel is not None and hasattr(channel, "send"):
+            return channel
+    me = getattr(guild, "me", None)
+    for channel in getattr(guild, "text_channels", []) or []:
+        try:
+            if me is None or channel.permissions_for(me).send_messages:
+                return channel
+        except Exception:
+            continue
+    return None
+
+
+async def _daily_board_post(guild: discord.Guild, now: Optional[float] = None) -> bool:
+    """Post today's board at most once, with catch-up if the bot was down."""
+    cfg = _guild_ping_cfg(guild.id)
+    if not cfg or not bool(cfg.get("enabled", False)):
+        return False
+    try:
+        hh, mm = (int(p) for p in str(cfg.get("time", DAILY_DEFAULT_TIME)).split(":"))
+    except (TypeError, ValueError):
+        hh, mm = 12, 0
+    local = _local_now(guild.id, now)
+    if local.hour * 60 + local.minute < hh * 60 + mm:
+        return False
+    day_key = local.date().isoformat()
+    if (SETTINGS.get("last_board_date") or {}).get(str(guild.id)) == day_key:
+        return False
+
+    channel = _board_channel(guild, cfg)
+    if channel is None:
+        print(f"Daily board: no postable channel in guild {guild.id} — skipping this check.")
+        return False
+
+    rows = _leaderboard(guild.id, 10)
+    if rows:
+        body = "\n".join(
+            f"**{i}.** <@{uid}> — **{score:,}** pts" for i, (uid, score) in enumerate(rows, 1)
+        )
+    else:
+        body = "No scores yet — be the first on the board!"
+    content = (
+        f"@everyone 🏆 **Daily Leaderboard** — {day_key}\n{body}\n\nKeep grinding! 🔥"
+    )
+
+    # Mark + persist BEFORE the send: a crash after the send can never double-post.
+    SETTINGS.setdefault("last_board_date", {})[str(guild.id)] = day_key
+    save_data()
+    try:
+        await channel.send(
+            content,
+            allowed_mentions=discord.AllowedMentions(everyone=True, users=True, roles=False),
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"Daily board post failed in guild {guild.id}: {exc!r}")
+        return False
+    return True
+
+
+# ------------------------------------------------------------------- champions
+
+def _period_keys(guild_id: int, now: Optional[float] = None) -> tuple[str, str]:
+    local = _local_now(guild_id, now)
+    iso = local.isocalendar()
+    return (
+        f"{iso.year}-W{int(iso.week):02d}",
+        f"{local.year}-{local.month:02d}",
+    )
+
+
+async def _ensure_champion_roles(guild: discord.Guild) -> dict[str, Optional[discord.Role]]:
+    found: dict[str, Optional[discord.Role]] = {}
+    specs = (
+        ("weekly", CHAMPION_WEEKLY_NAME, WEEKLY_COLOUR),
+        ("monthly", CHAMPION_MONTHLY_NAME, MONTHLY_COLOUR),
+    )
+    for kind, name, colour in specs:
+        role = next(
+            (r for r in getattr(guild, "roles", []) if (r.name or "").upper() == name),
+            None,
+        )
+        if role is None:
+            try:
+                role = await guild.create_role(
+                    name=name, colour=discord.Colour(colour),
+                    hoist=False, mentionable=False,
+                    reason="Synergy: champion role auto-created",
+                )
+            except discord.Forbidden:
+                print(f"⚠️ Cannot create '{name}' in guild {guild.id}: missing Manage Roles")
+                role = None
+            except Exception as exc:  # noqa: BLE001
+                print(f"⚠️ Could not create '{name}' in guild {guild.id}: {exc!r}")
+                role = None
+        found[kind] = role
+    return found
+
+
+async def _resolve_member(guild: discord.Guild, user_id: int):
+    if not user_id:
+        return None
+    member = guild.get_member(user_id) if hasattr(guild, "get_member") else None
+    if member is not None:
+        return member
+    try:
+        return await guild.fetch_member(user_id)
+    except Exception:
+        return None
+
+
+def _has_role(member, role) -> bool:
+    return any(getattr(r, "id", None) == getattr(role, "id", None) for r in getattr(member, "roles", []))
+
+
+async def _assign_champion(
+    guild: discord.Guild, kind: str, period: str, role, leader_id: int
+) -> bool:
+    """Idempotent within a period: never re-grants, never double-removes."""
+    gid = str(guild.id)
+    stored = CHAMPIONS[kind].get(gid) or {}
+    stored_period = str(stored.get("period") or "")
+    stored_user = int(stored.get("user_id") or 0)
+    leader_id = int(leader_id or 0)
+
+    # Same period, same holder → nothing to do at all.
+    if stored_period == period and stored_user == leader_id:
+        return False
+    if role is None:
+        return False  # no permission — retried on the next check, never persisted
+
+    old_member = await _resolve_member(guild, stored_user) if stored_user else None
+    if old_member is not None and stored_user != leader_id and _has_role(old_member, role):
+        try:
+            await old_member.remove_roles(role, reason=f"Synergy: {kind} champion ended")
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ Could not remove {kind} champion role from {stored_user}: {exc!r}")
+
+    if not leader_id:
+        CHAMPIONS[kind][gid] = {"period": period, "user_id": 0}
+        mark_dirty()
+        return True
+
+    member = await _resolve_member(guild, leader_id)
+    if member is None:
+        return False
+    if not _has_role(member, role):
+        try:
+            await member.add_roles(role, reason=f"Synergy: {kind} champion {period}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ Could not grant {kind} champion role to {leader_id}: {exc!r}")
+            return False
+    CHAMPIONS[kind][gid] = {"period": period, "user_id": leader_id}
+    mark_dirty()
+    return True
+
+
+async def _champion_tick(
+    now: Optional[float] = None,
+    guilds: Optional[list] = None,
+    force: bool = False,
+) -> None:
+    global _last_champion_check
+    stamp = time.time() if now is None else float(now)
+    if not force and stamp - _last_champion_check < CHAMPION_CHECK_SECONDS:
+        return
+    _last_champion_check = stamp
+    for guild in list(bot.guilds if guilds is None else guilds):
+        try:
+            weekly_key, monthly_key = _period_keys(guild.id, now)
+            roles = await _ensure_champion_roles(guild)
+            rows = _leaderboard(guild.id, 1)
+            leader_id = rows[0][0] if rows else 0
+            await _assign_champion(guild, "weekly", weekly_key, roles.get("weekly"), leader_id)
+            await _assign_champion(guild, "monthly", monthly_key, roles.get("monthly"), leader_id)
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ Champion check failed in guild {getattr(guild, 'id', '?')}: {exc!r}")
+
+
+# -------------------------------------------------------------------- arrivals
+
+def _red_ansi(text: str) -> str:
+    return "```ansi\n\u001b[1;31m" + text + "\n```"
+
+
+def _arrival_text_for(guild: discord.Guild, member) -> Optional[str]:
+    """Highest-priority announced role wins; custom map text overrides defaults."""
+    custom = ARRIVAL_ROLES.get(str(guild.id)) or {}
+    best_priority = -1
+    best_text: Optional[str] = None
+    for role in getattr(member, "roles", []) or []:
+        name = (getattr(role, "name", "") or "").upper()
+        rid = str(getattr(role, "id", ""))
+        mapped = custom.get(rid)
+        if name == CHAMPION_MONTHLY_NAME:
+            priority, default = 100, "[THE MONTHLY CHAMPION HAS ARRIVED]"
+        elif name == CHAMPION_WEEKLY_NAME:
+            priority, default = 90, "[THE WEEKLY CHAMPION HAS ARRIVED]"
+        elif SUPPORT_ROLE_ID and getattr(role, "id", 0) == SUPPORT_ROLE_ID:
+            priority, default = 80, "[THE OWNER HAS ARRIVED]"
+        elif mapped:
+            priority, default = 50, mapped
+        else:
+            continue
+        text = mapped or default
+        if priority > best_priority:
+            best_priority, best_text = priority, text
+    if best_text is None and getattr(member, "id", 0) == getattr(guild, "owner_id", -1):
+        best_text = custom.get("owner") or "[THE OWNER HAS ARRIVED]"
+    return best_text
+
+
+async def _arrival_announce(message: discord.Message) -> None:
+    try:
+        if message.author.bot or message.guild is None:
+            return
+        guild = message.guild
+        member = message.author
+        text = _arrival_text_for(guild, member)
+        if not text:
+            return
+        uid = str(member.id)
+        gid = str(guild.id)
+        day_key = _local_now(guild.id).date().isoformat()
+        if (ARRIVAL_LAST.get(gid) or {}).get(uid) == day_key:
+            return
+        # Mark before sending: two rapid messages can never produce two lines.
+        ARRIVAL_LAST.setdefault(gid, {})[uid] = day_key
+        mark_dirty()
+        await message.channel.send(_red_ansi(text))
+    except Exception as exc:  # noqa: BLE001
+        print(f"Arrival announcement failed: {exc!r}")
+
+
+# ----------------------------------------------------------------- background
+
+@tasks.loop(seconds=60)
+async def daily_pulse() -> None:
+    try:
+        await _daily_tick()
+    except Exception as exc:  # noqa: BLE001
+        print(f"Daily pulse failed: {exc!r}")
+
+
+async def _daily_tick(now: Optional[float] = None, guilds: Optional[list] = None) -> None:
+    for guild in list(bot.guilds if guilds is None else guilds):
+        try:
+            await _daily_board_post(guild, now)
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ Daily board check failed in guild {getattr(guild, 'id', '?')}: {exc!r}")
+    try:
+        await _champion_tick(now, guilds)
+    except Exception as exc:  # noqa: BLE001
+        print(f"⚠️ Champion tick failed: {exc!r}")
+
+
+# ------------------------------------------------------- prefix-only admin cmds
+
+@bot.command(name="dailyping")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def dailyping_cmd(
+    ctx: commands.Context,
+    value: Optional[str] = None,
+    channel: Optional[discord.TextChannel] = None,
+) -> None:
+    """Show or set the daily @everyone leaderboard ping.
+
+    Usage: !dailyping 12:00 [#channel] · !dailyping off · !dailyping on
+    """
+    gid = str(ctx.guild.id)
+    cfg = SETTINGS.setdefault("dailyping", {}).setdefault(gid, {})
+    cfg.setdefault("time", DAILY_DEFAULT_TIME)
+    cfg.setdefault("tz", DAILY_DEFAULT_TZ)
+    cfg.setdefault("enabled", True)
+    cfg.setdefault("channel", 0)
+
+    if value is None:
+        last = (SETTINGS.get("last_board_date") or {}).get(gid, "never")
+        where = ctx.guild.get_channel(int(cfg.get("channel") or 0))
+        await ctx.send(embed=info(
+            f"**Status:** {'on' if cfg.get('enabled') else 'off'}\n"
+            f"**Time:** `{cfg.get('time', DAILY_DEFAULT_TIME)}` ({cfg.get('tz', DAILY_DEFAULT_TZ)})\n"
+            f"**Channel:** {where.mention if where else 'auto (configured / system / first usable)'}\n"
+            f"**Last posted:** {last}\n\n"
+            f"Set with `{PREFIX}dailyping 12:00` or `{PREFIX}dailyping 12:00 #channel`; "
+            f"turn it off with `{PREFIX}dailyping off`.",
+            "📣 Daily leaderboard ping",
+        ))
+        return
+
+    word = value.strip().lower()
+    if word in ("off", "disable", "stop", "false"):
+        cfg["enabled"] = False
+        save_data()
+        await ctx.send(embed=ok("Daily leaderboard ping is **off**.", "📣 Saved"))
+        return
+    if word in ("on", "enable", "start", "true"):
+        cfg["enabled"] = True
+        save_data()
+        await ctx.send(embed=ok(
+            f"Daily ping is **on** at `{cfg['time']}` ({cfg['tz']}).", "📣 Saved"
+        ))
+        return
+
+    if not re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", value.strip()):
+        await ctx.send(embed=err(
+            f"`{value}` isn't a time. Use **HH:MM** in 24-hour form, e.g. `{PREFIX}dailyping 12:00` "
+            f"or `{PREFIX}dailyping 09:30`.",
+            "❌ Bad time",
+        ))
+        return
+    hh, mm = (int(p) for p in value.strip().split(":"))
+    cfg["time"] = f"{hh:02d}:{mm:02d}"
+    cfg["enabled"] = True
+    if channel is not None:
+        cfg["channel"] = channel.id
+    save_data()
+    where = ctx.guild.get_channel(int(cfg.get("channel") or 0))
+    await ctx.send(embed=ok(
+        f"Daily leaderboard ping set to `{cfg['time']}` ({cfg['tz']}) "
+        f"→ {where.mention if where else 'auto channel'}.",
+        "📣 Saved",
+    ))
+
+
+@bot.group(name="arrival", invoke_without_command=True, case_insensitive=True)
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def arrival_group(
+    ctx: commands.Context,
+    role: Optional[discord.Role] = None,
+    *,
+    text: str = "",
+) -> None:
+    """Map an announced role to its red arrival line.
+
+    Usage: !arrival @Role | TEXT   ·   !arrival list
+    """
+    if role is None:
+        await ctx.send(embed=info(
+            f"Usage: `{PREFIX}arrival @Role | TEXT` — set the red line posted when "
+            f"that role speaks first each day.\nSee the current map with `{PREFIX}arrival list`.\n"
+            "Built-in roles (MONTHLY/WEEKLY CHAMPION, support role, server owner) work "
+            "without any setup.",
+            "📣 Arrival announcements",
+        ))
+        return
+    cleaned = text.strip()
+    if cleaned.startswith("|"):
+        cleaned = cleaned[1:].strip()
+    if not cleaned:
+        await ctx.send(embed=err(f"Give the text too: `{PREFIX}arrival @{role.name} | TEXT`."))
+        return
+    gid = str(ctx.guild.id)
+    ARRIVAL_ROLES.setdefault(gid, {})[str(role.id)] = cleaned[:200]
+    mark_dirty()
+    save_data()
+    await ctx.send(embed=ok(
+        f"{role.mention} now announces with:\n{_red_ansi(cleaned[:200])}",
+        "📣 Arrival text saved",
+    ))
+
+
+@arrival_group.command(name="list")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def arrival_list(ctx: commands.Context) -> None:
+    """Show the default and custom arrival announcements."""
+    gid = str(ctx.guild.id)
+    custom = ARRIVAL_ROLES.get(gid) or {}
+    lines = [
+        f"**{CHAMPION_MONTHLY_NAME}** → `[THE MONTHLY CHAMPION HAS ARRIVED]` (built in)",
+        f"**{CHAMPION_WEEKLY_NAME}** → `[THE WEEKLY CHAMPION HAS ARRIVED]` (built in)",
+        "**Support role / server owner** → `[THE OWNER HAS ARRIVED]` (built in)",
+    ]
+    if custom:
+        lines.append("")
+        lines.append("**Custom**")
+        for rid, text in custom.items():
+            role = ctx.guild.get_role(int(rid)) if str(rid).isdigit() else None
+            where = role.mention if role else f"`deleted role {rid}`"
+            lines.append(f"{where} → `{text}`")
+    else:
+        lines.append("\nNo custom roles yet. Add one with `!arrival @Role | TEXT`.")
+    await ctx.send(embed=info("\n".join(lines)[:3900], "📣 Arrival announcements"))
+
+
+# ------------------------------------------------------------------ diamond shop
+
+DIAMOND_SHOP: list[dict] = [
+    {"key": "token", "label": "1 spin token", "cost": 25, "kind": "token", "amount": 1},
+    {"key": "token5", "label": "5 spin tokens", "cost": 100, "kind": "token", "amount": 5},
+    {"key": "role:VIP", "label": "VIP role", "cost": 150, "kind": "role",
+     "role_name": "VIP", "colour": 0x00E5FF},
+    {"key": "role:Diamond", "label": "Diamond role", "cost": 400, "kind": "role",
+     "role_name": "Diamond", "colour": 0x9B59B6},
+    {"key": "flair", "label": "✨ nickname flair", "cost": 60, "kind": "flair"},
+]
+DIAMOND_SHOP_BY_KEY: dict[str, dict] = {item["key"].lower(): item for item in DIAMOND_SHOP}
+SHOP_ALIASES = {
+    "vip": "role:vip", "diamond": "role:diamond", "role:vip": "role:vip",
+    "role:diamond": "role:diamond", "tokens": "token", "token5": "token5",
+}
+
+
+def _shop_owned(guild_id: int, user_id: int) -> dict:
+    gid, uid = str(guild_id), str(user_id)
+    return SHOP_OWNED.setdefault(gid, {}).setdefault(uid, {"roles": [], "flair": False})
+
+
+def _shop_item(raw: str) -> Optional[dict]:
+    key = (raw or "").strip().lower()
+    key = SHOP_ALIASES.get(key, key)
+    return DIAMOND_SHOP_BY_KEY.get(key)
+
+
+def _shop_catalogue_text() -> str:
+    return "\n".join(
+        f"`{item['key']}` — **{item['cost']}** 💎 · {item['label']}" for item in DIAMOND_SHOP
+    )
+
+
+@spinwheel.command(name="shop", description="Spend diamonds on tokens, roles and flair")
+@commands.guild_only()
+async def spin_shop(ctx: commands.Context) -> None:
+    """The fixed diamond catalogue. Prices never change at runtime."""
+    rec = _lucky_user(ctx.guild.id, ctx.author.id)
+    embed = info(
+        f"**Your balance:** 💎 **{int(rec['diamonds']):,}** diamonds\n\n"
+        f"{_shop_catalogue_text()}\n\n"
+        f"Buy with `{PREFIX}passwheel buy <item>`.",
+        "💎 Diamond shop",
+    )
+    embed.set_footer(text="Diamonds come from lucky-wheel spins and pass level-ups")
+    await _lucky_reply(ctx, embed)
+
+
+@spinwheel.command(name="buy", description="Buy a diamond-shop item")
+@commands.guild_only()
+async def spin_buy(ctx: commands.Context, item_key: str) -> None:
+    """Buy tokens, a permanent role, or the nickname flair with diamonds."""
+    item = _shop_item(item_key)
+    if item is None:
+        await _lucky_reply(ctx, err(
+            f"No shop item called `{item_key}`.\n\n{_shop_catalogue_text()}", "💎 Unknown item"
+        ))
+        return
+
+    gid, uid = ctx.guild.id, ctx.author.id
+    rec = _lucky_user(gid, uid)
+    owned = _shop_owned(gid, uid)
+    balance = int(rec["diamonds"])
+    cost = int(item["cost"])
+    guild = ctx.guild
+    me = guild.me
+
+    # --- refusals that must never charge ---------------------------------
+    if item["kind"] == "role" and item["key"] in (owned.get("roles") or []):
+        await _lucky_reply(ctx, err(
+            f"You already own the **{item['role_name']}** role — nothing was charged.",
+            "💎 Already owned",
+        ))
+        return
+
+    if item["kind"] == "role":
+        if me is None or not getattr(me.guild_permissions, "manage_roles", False):
+            await _lucky_reply(ctx, err(
+                "I need **Manage Roles** to hand out that role — nothing was charged.",
+                "❌ Missing permission",
+            ))
+            return
+        existing = next(
+            (r for r in guild.roles if (r.name or "").lower() == item["role_name"].lower()), None
+        )
+        if existing is not None and existing >= me.top_role:
+            await _lucky_reply(ctx, err(
+                f"**{item['role_name']}** sits above my role, so I can't assign it — nothing was charged.",
+                "❌ Role too high",
+            ))
+            return
+        if existing is not None and any(r.id == existing.id for r in getattr(ctx.author, "roles", [])):
+            owned.setdefault("roles", []).append(item["key"])
+            mark_dirty()
+            await _lucky_reply(ctx, err(
+                f"You already have the **{item['role_name']}** role — nothing was charged.",
+                "💎 Already owned",
+            ))
+            return
+
+    if item["kind"] == "flair":
+        if me is None or not getattr(me.guild_permissions, "manage_nicknames", False):
+            await _lucky_reply(ctx, err(
+                "I need **Manage Nicknames** to add the flair — nothing was charged.",
+                "❌ Missing permission",
+            ))
+            return
+        if owned.get("flair"):
+            await _lucky_reply(ctx, err(
+                "Your nickname already has the ✨ flair — nothing was charged.", "💎 Already owned"
+            ))
+            return
+
+    if balance < cost:
+        await _lucky_reply(ctx, err(
+            f"That costs 💎 **{cost}** and you have 💎 **{balance}** — nothing was charged. "
+            f"You need **{cost - balance}** more.",
+            "💎 Not enough diamonds",
+        ))
+        return
+
+    # --- charge exactly once ---------------------------------------------
+    rec["diamonds"] = balance - cost
+    mark_dirty()
+
+    def _refund(reason: str) -> None:
+        rec["diamonds"] = int(rec["diamonds"]) + cost
+        mark_dirty()
+        print(f"Diamond shop refund ({cost}💎) for {uid}: {reason}")
+
+    # --- deliver ----------------------------------------------------------
+    if item["kind"] == "token":
+        amount = int(item["amount"])
+        _grant_spin_token(uid, gid, actor_id=0, amount=amount)
+        await _lucky_reply(ctx, ok(
+            f"Bought 🎟 **{amount}** spin token(s) for 💎 **{cost}**.\n"
+            f"**Balance:** 💎 **{int(rec['diamonds']):,}**",
+            "💎 Purchased",
+        ))
+        return
+
+    if item["kind"] == "role":
+        role = next(
+            (r for r in guild.roles if (r.name or "").lower() == item["role_name"].lower()), None
+        )
+        if role is None:
+            try:
+                role = await guild.create_role(
+                    name=item["role_name"], colour=discord.Colour(int(item["colour"])),
+                    hoist=False, mentionable=False, reason=f"Diamond shop: {uid}",
+                )
+            except discord.Forbidden:
+                _refund("missing Manage Roles while creating role")
+                await _lucky_reply(ctx, err(
+                    "Discord refused the role creation (missing **Manage Roles**) — "
+                    f"💎 **{cost}** was refunded.",
+                    "❌ Refunded",
+                ))
+                return
+            except Exception as exc:  # noqa: BLE001
+                _refund(f"role create failed: {exc!r}")
+                await _lucky_reply(ctx, err(
+                    f"Role creation failed — 💎 **{cost}** was refunded.", "❌ Refunded"
+                ))
+                return
+        try:
+            if not any(r.id == role.id for r in getattr(ctx.author, "roles", [])):
+                await ctx.author.add_roles(role, reason=f"Diamond shop: {uid}")
+        except Exception as exc:  # noqa: BLE001
+            _refund(f"role assign failed: {exc!r}")
+            await _lucky_reply(ctx, err(
+                "Discord refused to assign that role (Manage Roles / role position) — "
+                f"💎 **{cost}** was refunded.",
+                "❌ Refunded",
+            ))
+            return
+        owned.setdefault("roles", [])
+        if item["key"] not in owned["roles"]:
+            owned["roles"].append(item["key"])
+        mark_dirty()
+        await _lucky_reply(ctx, ok(
+            f"You now have the {role.mention} role for 💎 **{cost}**.\n"
+            f"**Balance:** 💎 **{int(rec['diamonds']):,}**",
+            "💎 Purchased",
+        ))
+        return
+
+    # flair
+    member = ctx.author
+    current = getattr(member, "nick", None) or getattr(member, "display_name", "") or member.name
+    new_nick = current if current.startswith("✨") else f"✨{current}"
+    new_nick = new_nick[:32]
+    try:
+        await member.edit(nick=new_nick, reason=f"Diamond shop flair: {uid}")
+    except discord.Forbidden:
+        _refund("missing Manage Nicknames while editing nickname")
+        await _lucky_reply(ctx, err(
+            "Discord refused the nickname change (missing **Manage Nicknames** or my role "
+            f"is too low) — 💎 **{cost}** was refunded.",
+            "❌ Refunded",
+        ))
+        return
+    except Exception as exc:  # noqa: BLE001
+        _refund(f"nickname edit failed: {exc!r}")
+        await _lucky_reply(ctx, err(
+            f"Nickname change failed — 💎 **{cost}** was refunded.", "❌ Refunded"
+        ))
+        return
+    owned["flair"] = True
+    mark_dirty()
+    await _lucky_reply(ctx, ok(
+        f"Your nickname is now **{new_nick}** for 💎 **{cost}**.\n"
+        f"**Balance:** 💎 **{int(rec['diamonds']):,}**",
+        "💎 Purchased",
+    ))
 
 
 # ===========================================================================
@@ -6258,7 +7373,7 @@ CATEGORIES: dict[str, list[str]] = {
         "addrole", "removerole", "nick", "say", "announce",
     ],
     "ℹ️ Info": ["userinfo", "serverinfo", "avatar", "servericon", "roles", "channelinfo", "snipe"],
-    "🎡 Wheel": ["spinwheel"],
+    "🎡 Wheel": ["passwheel"],
     "🧰 Utility": [
         "afk", "remind", "poll", "math", "b64", "password", "randomnumber",
         "uuidgen", "lmgtfy", "timestamp",
@@ -6287,6 +7402,7 @@ CATEGORIES: dict[str, list[str]] = {
                           "yttradeaccept", "yttradecancel", "ytspawn", "ytset",
                           "ytavatar", "ytemoji"],
     "👋 Welcome": ["autorole"],
+    "📣 Announcements (prefix-only)": ["dailyping", "arrival"],
     "🛒 Market": [
         "wallet", "shop", "inv",
         "market shop", "market dailyshop", "market buy", "market sell",

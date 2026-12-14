@@ -4636,6 +4636,7 @@ def _serialize() -> dict:
         "auction": AUCTION,
         "greetings": {k: t for k, t in GREETED.items() if time.time() - t < 7 * 86400},
         "spinwheel": SPINWHEEL,
+        "lucky": LUCKY,
         "trades": {tid: t for tid, t in TRADES.items() if time.time() < t.get("expires", 0)},
         "tickets": {
             str(t.channel_id): {
@@ -4912,11 +4913,61 @@ async def restore_state() -> None:
         except Exception:
             continue
 
+    # Lucky-wheel state: skip malformed rows, coerce every number, and never
+    # trust a stored `level` below what the XP implies (a level is only ever
+    # paid when it is crossed live, so restore must not pay anything).
+    restored_lucky = 0
+    lucky_raw = raw.get("lucky")
+    if not isinstance(lucky_raw, dict):
+        lucky_raw = {}
+    for gid, saved in lucky_raw.items():
+        try:
+            gid_key = str(int(gid))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(saved, dict):
+            continue
+        entry = {"users": {}, "spins": 0, "coin_payout": 0, "diamond_payout": 0,
+                 "token_payout": 0, "coins_spent": 0,
+                 "coin_level_payout": 0, "diamond_level_payout": 0}
+        for field in ("spins", "coin_payout", "diamond_payout", "token_payout", "coins_spent"):
+            try:
+                entry[field] = max(0, int(saved.get(field, 0) or 0))
+            except (TypeError, ValueError):
+                entry[field] = 0
+        users = saved.get("users") or {}
+        if isinstance(users, dict):
+            for uid, row in users.items():
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    uid_key = str(int(uid))
+                    xp = max(0, int(row.get("xp", 0) or 0))
+                    diamonds = max(0, int(row.get("diamonds", 0) or 0))
+                    spins = max(0, int(row.get("lucky_spins", 0) or 0))
+                    level = max(1, int(row.get("level", 1) or 1))
+                except (TypeError, ValueError):
+                    continue
+                # A level already paid for is kept; if it is behind the XP, the
+                # fix is silent (no retroactive payout, no double pay).
+                level = max(level, _pass_level(xp))
+                cleaned = {"diamonds": diamonds, "xp": xp, "level": level,
+                           "lucky_spins": spins}
+                entry["users"][uid_key] = cleaned
+        for field in ("coin_level_payout", "diamond_level_payout"):
+            try:
+                entry[field] = max(0, int(saved.get(field, 0) or 0))
+            except (TypeError, ValueError):
+                entry[field] = 0
+        LUCKY[gid_key] = entry
+        restored_lucky += 1
+
     active = [g for g in GIVEAWAYS.values() if not g.ended]
     print(
         f"Restored {restored_warnings} warning record(s), {restored_gw} giveaway(s) "
         f"({len(active)} still running), {restored_tickets} ticket(s), "
-        f"{restored_eco} wallet(s) and {restored_items} item(s) from {DATA_FILE}."
+        f"{restored_eco} wallet(s), {restored_items} item(s) and "
+        f"{restored_lucky} lucky guild(s) from {DATA_FILE}."
     )
 
     for gw in active:
@@ -5638,10 +5689,15 @@ async def spinwheel(ctx: commands.Context) -> None:
             f"\n\n🔒 **{locked[0]['label']}** unlocks after **{locked[0]['min_spins']} spins** "
             f"— you're at **{spins}**, {max(0, locked[0]['min_spins'] - spins)} to go."
         )
+    # Read-only view of the lucky record: viewing the panel never creates a row.
+    lucky = _lucky(ctx.guild.id)["users"].get(str(uid)) or {"level": 1, "diamonds": 0}
     embed = info(
-        f"**Spin tokens:** {tokens}\n**Total spins:** {spins}\n\n"
+        f"**Spin tokens:** {tokens}\n**Total spins:** {spins}\n"
+        f"**Lucky pass:** Lv **{int(lucky.get('level', 1))}** · "
+        f"💎 **{int(lucky.get('diamonds', 0))}** · {_coins(_eco(uid)['bal'])}\n\n"
         f"**Current odds**\n{_wheel_odds(pool)}{note}\n\n"
-        f"`{PREFIX}spinwheel spin` · `{PREFIX}spinwheel list`",
+        f"`{PREFIX}spinwheel spin` · `{PREFIX}spinwheel lucky` · "
+        f"`{PREFIX}spinwheel pass` · `{PREFIX}spinwheel list`",
         "🎡 The Wheel",
     )
     await _wheel_reply(ctx, embed)
@@ -5947,6 +6003,237 @@ async def spin_stats(ctx: commands.Context, member: Optional[discord.Member] = N
         f"🎡 {target.display_name}",
     )
     await _wheel_reply(ctx, embed)
+
+
+# ===========================================================================
+# 7g. LUCKY WHEEL + PASS  (coins from the economy, diamonds from LUCKY)
+# ===========================================================================
+#
+# A second wheel that costs coins instead of tokens and pays coins, diamonds,
+# pass XP or a token. Every spin also grants base XP; XP raises the pass level,
+# and each newly crossed level pays once (100 coins + 2 diamonds, plus a token
+# every 5th level). `level` is stored so a restart can never pay the same level
+# twice -- only levels crossed after the stored value are rewarded.
+
+LUCKY: dict[str, dict] = {}   # guild_id -> {"users": {}, "spins": 0, "coin_payout": 0, ...}
+
+LUCKY_COST = 100              # coins per lucky spin
+LUCKY_BASE_XP = 10            # every spin grants this much pass XP
+PASS_XP_PER_LEVEL = 250       # level = 1 + xp // 250
+PASS_LEVEL_COINS = 100        # paid per newly crossed level
+PASS_LEVEL_DIAMONDS = 2
+PASS_TOKEN_EVERY = 5          # every 5th level also pays one spin token
+
+# Exactly one of these is awarded per spin. Weights sum to 100.
+LUCKY_OUTCOMES: list[dict] = [
+    {"key": "coins_small",  "label": "150 coins",     "emoji": "🪙", "kind": "coins",    "amount": 150, "weight": 35},
+    {"key": "coins_big",    "label": "400 coins",     "emoji": "💰", "kind": "coins",    "amount": 400, "weight": 20},
+    {"key": "dia_small",    "label": "5 diamonds",    "emoji": "💎", "kind": "diamonds", "amount": 5,   "weight": 20},
+    {"key": "dia_big",      "label": "15 diamonds",   "emoji": "💠", "kind": "diamonds", "amount": 15,  "weight": 8},
+    {"key": "xp",           "label": "25 pass XP",    "emoji": "✨", "kind": "xp",       "amount": 25,  "weight": 12},
+    {"key": "token",        "label": "1 spin token",  "emoji": "🎟", "kind": "token",    "amount": 1,   "weight": 5},
+]
+LUCKY_LABEL = "Synergy · wheel"
+
+
+def _lucky(guild_id: int) -> dict:
+    key = str(guild_id)
+    state = LUCKY.get(key)
+    if state is None:
+        state = {"users": {}, "spins": 0, "coin_payout": 0, "diamond_payout": 0,
+                 "token_payout": 0, "coins_spent": 0,
+                 "coin_level_payout": 0, "diamond_level_payout": 0}
+        LUCKY[key] = state
+        mark_dirty()
+    state.setdefault("users", {})
+    for field, default in (("spins", 0), ("coin_payout", 0), ("diamond_payout", 0),
+                           ("token_payout", 0), ("coins_spent", 0),
+                           ("coin_level_payout", 0), ("diamond_level_payout", 0)):
+        state.setdefault(field, default)
+    return state
+
+
+def _lucky_user(guild_id: int, user_id: int) -> dict:
+    """Per-user lucky record. `level` is what has already been paid for."""
+    users = _lucky(guild_id)["users"]
+    key = str(user_id)
+    rec = users.get(key)
+    if rec is None:
+        rec = {"diamonds": 0, "xp": 0, "level": 1, "lucky_spins": 0}
+        users[key] = rec
+        # A fresh row must reach disk even if nothing else changes this tick.
+        mark_dirty()
+    rec.setdefault("diamonds", 0)
+    rec.setdefault("xp", 0)
+    rec.setdefault("level", 1 + int(rec["xp"]) // PASS_XP_PER_LEVEL)
+    rec.setdefault("lucky_spins", 0)
+    return rec
+
+
+def _pass_level(xp: int) -> int:
+    return 1 + max(0, int(xp)) // PASS_XP_PER_LEVEL
+
+
+def _pass_milestone(level: int) -> int:
+    """Next level that pays a token -- 5, 10, 15 ... (strictly above `level`)."""
+    return (max(1, int(level)) // PASS_TOKEN_EVERY + 1) * PASS_TOKEN_EVERY
+
+
+def _lucky_pick() -> dict:
+    total = sum(o["weight"] for o in LUCKY_OUTCOMES)
+    roll = random.uniform(0, total)
+    upto = 0.0
+    for outcome in LUCKY_OUTCOMES:
+        upto += outcome["weight"]
+        if roll <= upto:
+            return outcome
+    return LUCKY_OUTCOMES[-1]
+
+
+def _pass_add_xp(guild_id: int, user_id: int, amount: int) -> dict:
+    """Add XP and pay only for levels not paid before. Returns a summary dict."""
+    rec = _lucky_user(guild_id, user_id)
+    before = int(rec["level"])
+    rec["xp"] = int(rec["xp"]) + max(0, int(amount))
+    after = _pass_level(rec["xp"])
+    summary = {"before": before, "after": before, "levels": 0,
+               "coins": 0, "diamonds": 0, "tokens": 0}
+    if after > before:
+        for lvl in range(before + 1, after + 1):
+            summary["coins"] += PASS_LEVEL_COINS
+            summary["diamonds"] += PASS_LEVEL_DIAMONDS
+            if lvl % PASS_TOKEN_EVERY == 0:
+                summary["tokens"] += 1
+        rec["level"] = after
+        rec["diamonds"] = int(rec["diamonds"]) + summary["diamonds"]
+        if summary["coins"]:
+            _eco(user_id)["bal"] = int(_eco(user_id).get("bal", 0)) + summary["coins"]
+        for _ in range(summary["tokens"]):
+            _grant_spin_token(user_id, guild_id, actor_id=0, amount=1)
+        state = _lucky(guild_id)
+        state["coin_level_payout"] = int(state.get("coin_level_payout", 0)) + summary["coins"]
+        state["diamond_level_payout"] = int(state.get("diamond_level_payout", 0)) + summary["diamonds"]
+        state["token_payout"] = int(state["token_payout"]) + summary["tokens"]
+        summary["after"] = after
+        summary["levels"] = after - before
+    return summary
+
+
+async def _lucky_reply(ctx: commands.Context, embed: discord.Embed) -> None:
+    """Ephemeral for slash; a normal channel reply for the prefix version."""
+    if ctx.interaction is not None:
+        if ctx.interaction.response.is_done():
+            await ctx.interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await ctx.interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+    await ctx.send(embed=embed)
+
+
+@spinwheel.command(name="lucky", description="Spin for coins and diamonds (costs 100 coins)")
+@commands.guild_only()
+async def spin_lucky(ctx: commands.Context) -> None:
+    """Pay 100 coins, draw one outcome, and always gain base pass XP."""
+    gid = ctx.guild.id
+    uid = ctx.author.id
+    wallet = _eco(uid)
+    balance = int(wallet.get("bal", 0))
+    if balance < LUCKY_COST:
+        await _lucky_reply(
+            ctx,
+            err(
+                f"A lucky spin costs {_coins(LUCKY_COST)} and you have {_coins(balance)}. "
+                f"You need **{LUCKY_COST - balance:,}** more — nothing was charged.\n"
+                f"Earn coins with `{PREFIX}eco daily` or `{PREFIX}eco work`.",
+                "🎡 Not enough coins",
+            ),
+        )
+        return
+
+    # Charge first, exactly once; the entry fee is never taken twice.
+    wallet["bal"] = balance - LUCKY_COST
+    state = _lucky(gid)
+    state["spins"] = int(state["spins"]) + 1
+    state["coins_spent"] = int(state["coins_spent"]) + LUCKY_COST
+    rec = _lucky_user(gid, uid)
+    rec["lucky_spins"] = int(rec["lucky_spins"]) + 1
+
+    outcome = _lucky_pick()
+    coins = 0
+    diamonds = 0
+    xp = LUCKY_BASE_XP
+    if outcome["kind"] == "coins":
+        coins = int(outcome["amount"])
+        wallet["bal"] = int(wallet["bal"]) + coins
+        state["coin_payout"] = int(state["coin_payout"]) + coins
+    elif outcome["kind"] == "diamonds":
+        diamonds = int(outcome["amount"])
+        rec["diamonds"] = int(rec["diamonds"]) + diamonds
+        state["diamond_payout"] = int(state["diamond_payout"]) + diamonds
+    elif outcome["kind"] == "xp":
+        xp += int(outcome["amount"])
+    elif outcome["kind"] == "token":
+        _grant_spin_token(uid, gid, actor_id=0, amount=int(outcome["amount"]))
+        state["token_payout"] = int(state["token_payout"]) + int(outcome["amount"])
+
+    levelup = _pass_add_xp(gid, uid, xp)
+    mark_dirty()
+
+    lines = [f"## {outcome['emoji']} {outcome['label']}", ""]
+    if coins:
+        lines.append(f"Paid out {_coins(coins)}.")
+    elif diamonds:
+        lines.append(f"Paid out 💎 **{diamonds}** diamond(s).")
+    elif outcome["kind"] == "token":
+        lines.append("Paid out 🎟 **1** spin token (see `!spinwheel stats`).")
+    else:
+        lines.append(f"Paid out ✨ **{outcome['amount']}** pass XP.")
+    if levelup["levels"]:
+        bonus = f"🆙 **Level {levelup['after']}!** +{levelup['coins']} coins, +{levelup['diamonds']} diamonds"
+        if levelup["tokens"]:
+            bonus += f", +{levelup['tokens']} spin token(s)"
+        lines.append(bonus)
+    lines.append(f"Cost {LUCKY_COST} coins · +{xp} XP")
+
+    embed = info("\n".join(lines), "🎡 Lucky wheel")
+    embed.add_field(name="Coins", value=_coins(int(wallet["bal"])), inline=True)
+    embed.add_field(name="Diamonds", value=f"💎 **{int(rec['diamonds']):,}**", inline=True)
+    embed.add_field(
+        name="Pass",
+        value=f"Lv **{int(rec['level'])}** · {int(rec['xp']) % PASS_XP_PER_LEVEL}/{PASS_XP_PER_LEVEL} XP",
+        inline=True,
+    )
+    embed.set_footer(text=f"{LUCKY_LABEL} · lucky spin #{int(state['spins'])}")
+    await _lucky_reply(ctx, embed)
+
+
+@spinwheel.command(name="pass", description="Your lucky pass level, XP and next milestone")
+@commands.guild_only()
+async def spin_pass(ctx: commands.Context) -> None:
+    """Progression card: level, XP, spins, diamonds and the next token milestone."""
+    gid = ctx.guild.id
+    uid = ctx.author.id
+    rec = _lucky_user(gid, uid)
+    xp = int(rec["xp"])
+    level = int(rec["level"])
+    into = xp % PASS_XP_PER_LEVEL
+    milestone = _pass_milestone(level)
+    to_go = (milestone - level) * PASS_XP_PER_LEVEL - into
+    lines = [
+        f"**Level:** {level}",
+        f"**XP:** {into}/{PASS_XP_PER_LEVEL} into this level · {xp:,} total",
+        f"**Next level:** {PASS_XP_PER_LEVEL - into} XP → +{PASS_LEVEL_COINS} coins, "
+        f"+{PASS_LEVEL_DIAMONDS} diamonds",
+        f"**Lucky spins:** {int(rec['lucky_spins'])}",
+        f"**Diamonds:** 💎 {int(rec['diamonds']):,}",
+        f"**Coins:** {_coins(int(_eco(uid).get('bal', 0)))}",
+        "",
+        f"**Next milestone — Level {milestone}:** 🎟 1 spin token "
+        f"(+{PASS_LEVEL_COINS} coins, +{PASS_LEVEL_DIAMONDS} diamonds) in {max(0, to_go):,} XP",
+    ]
+    embed = info("\n".join(lines), "🎟 Lucky pass")
+    embed.set_footer(text=f"{LUCKY_LABEL} · 1 level per {PASS_XP_PER_LEVEL} XP · token every {PASS_TOKEN_EVERY} levels")
+    await _lucky_reply(ctx, embed)
 
 
 # ===========================================================================

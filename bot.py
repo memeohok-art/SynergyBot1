@@ -904,7 +904,7 @@ async def uuidgen(ctx: commands.Context) -> None:
     await ctx.send(embed=info(f"`{_uuid.uuid4()}`", "🔖 UUID"))
 
 
-@bot.hybrid_command(name="lmgtfy")
+@bot.command(name="lmgtfy")
 async def lmgtfy(ctx: commands.Context, *, query: str) -> None:
     """Let me Google that for you."""
     from urllib.parse import quote_plus
@@ -1143,7 +1143,7 @@ async def iq(ctx: commands.Context, member: Optional[discord.Member] = None) -> 
     await ctx.send(embed=fun(f"🧠 **{target.display_name}**'s IQ: **{60 + seed('iq', target.id) % 85}**", "IQ"))
 
 
-@bot.hybrid_command(name="gayrate", aliases=["gay"])
+@bot.command(name="gayrate", aliases=["gay"])
 async def gayrate(ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
     """Silly 0-100 metric. All in good fun."""
     target = member or ctx.author
@@ -1310,7 +1310,7 @@ async def numberbetween(ctx: commands.Context, low: int = 1, high: int = 10) -> 
         await msg.reply(embed=err(f"Nope — it was **{secret}**."))
 
 
-@bot.hybrid_command(name="bofh", aliases=["excuse"])
+@bot.command(name="bofh", aliases=["excuse"])
 async def bofh(ctx: commands.Context) -> None:
     """Random tech excuse."""
     excuses = [
@@ -5570,7 +5570,7 @@ async def auto_reply(message: discord.Message) -> None:
         print(f"Auto-reply failed: {exc}")
 
 
-@bot.hybrid_command(name="echoslash")
+@bot.command(name="echoslash")
 async def echoslash(ctx: commands.Context, *, text: str = "hello") -> None:
     """Simple echo, handy for testing the prefix works."""
     await ctx.reply(text, mention_author=False)
@@ -7360,6 +7360,45 @@ async def spin_buy(ctx: commands.Context, item_key: str) -> None:
     ))
 
 
+# ---------------------------------------------------------------------------
+# Top-level shortcuts
+#
+# Discord allows 100 top-level slash commands. These four thin wrappers reuse
+# the exact group implementations — no logic is duplicated — and free their
+# slots by demoting four rarely-slash-used commands to prefix-only above.
+# ---------------------------------------------------------------------------
+
+@bot.hybrid_command(name="spin", description="Spend one token and spin the wheel")
+@commands.guild_only()
+async def spin_top(ctx: commands.Context) -> None:
+    """Shortcut for /passwheel spin (prefix: !spin)."""
+    await spin_spin.callback(ctx)
+
+
+@bot.hybrid_command(name="lucky", description="Spin for coins and diamonds (costs 100 coins)")
+@commands.guild_only()
+async def lucky_top(ctx: commands.Context) -> None:
+    """Shortcut for /passwheel lucky (prefix: !lucky)."""
+    await spin_lucky.callback(ctx)
+
+
+@bot.hybrid_command(name="pass", description="Your lucky pass level, XP and next milestone")
+@commands.guild_only()
+async def pass_top(ctx: commands.Context) -> None:
+    """Shortcut for /passwheel pass (prefix: !pass)."""
+    await spin_pass.callback(ctx)
+
+
+@bot.hybrid_command(name="dshop", description="Diamond shop: browse the catalogue or buy an item")
+@commands.guild_only()
+async def dshop_top(ctx: commands.Context, item: Optional[str] = None) -> None:
+    """Shortcut for /passwheel shop and /passwheel buy (prefix: !dshop [item])."""
+    if item:
+        await spin_buy.callback(ctx, item)
+    else:
+        await spin_shop.callback(ctx)
+
+
 # ===========================================================================
 # HELP CATEGORIES  (also used by !help — keep names in sync with @bot.command)
 # ===========================================================================
@@ -7382,7 +7421,7 @@ CATEGORIES: dict[str, list[str]] = {
         "addrole", "removerole", "nick", "say", "announce",
     ],
     "ℹ️ Info": ["userinfo", "serverinfo", "avatar", "servericon", "roles", "channelinfo", "snipe"],
-    "🎡 Wheel": ["passwheel"],
+    "🎡 Wheel": ["passwheel", "spin", "lucky", "pass", "dshop"],
     "🧰 Utility": [
         "afk", "remind", "poll", "math", "b64", "password", "randomnumber",
         "uuidgen", "lmgtfy", "timestamp",

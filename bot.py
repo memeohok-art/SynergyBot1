@@ -5718,8 +5718,13 @@ async def spin_spin(ctx: commands.Context) -> None:
         color=rarity["color"],
     )
     dm_embed.set_footer(text=f"Spin #{new_spins} · {max(0, tokens - 1)} token(s) left")
+    # The raw URL also goes in the message body: embeds can be collapsed or stripped,
+    # a plain URL on its own line is always visible and copyable.
+    dm_text = f"**{reward['name']}**"
+    if link:
+        dm_text += f"\n{link}"
     try:
-        await ctx.author.send(embed=dm_embed)
+        await ctx.author.send(content=dm_text, embed=dm_embed)
         dm_sent = True
     except discord.Forbidden:
         dm_sent = False
@@ -5729,7 +5734,8 @@ async def spin_spin(ctx: commands.Context) -> None:
 
     if dm_sent:
         description = (
-            f"## {reward['name']}\n\n📬 Sent to your DMs — check your inbox for the reward link."
+            f"## {reward['name']}\n\n{claim}\n\n"
+            "📬 Sent to your DMs too, so the link won't disappear."
         )
     else:
         description = (

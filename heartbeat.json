@@ -1,7 +1,7 @@
 {
-  "updated_at": "2026-12-16T00:36:11.422Z",
-  "updated_epoch": 1797381371,
-  "state": "restarting",
+  "updated_at": "2026-12-16T00:36:13.233Z",
+  "updated_epoch": 1797381373,
+  "state": "stopped",
   "alive": false,
   "pid": null,
   "bot_uptime_s": 0,

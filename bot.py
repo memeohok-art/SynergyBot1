@@ -6742,14 +6742,54 @@ def _leaderboard(guild_id: int, limit: int = 10) -> list[tuple[int, int]]:
     return rows[:max(1, int(limit))]
 
 
+MAIN_CHAT_HINTS = ("general", "main chat", "main-chat", "mainchat", "main", "chat", "lounge")
+
+
+def _is_main_chat(channel) -> bool:
+    """True when the channel name looks like the server's main chat.
+
+    Channel names carry decoration like ``「💬」general`` or ``#general``, so the
+    name is reduced to lowercase words before matching.
+    """
+    raw = str(getattr(channel, "name", "") or "").lower()
+    words = re.sub(r"[^a-z0-9 ]+", " ", raw).split()
+    joined = " ".join(words)
+    if not joined:
+        return False
+    return any(hint in joined or hint == w for w in words for hint in MAIN_CHAT_HINTS)
+
+
 def _board_channel(guild: discord.Guild, cfg: dict):
-    """Configured channel → configured announcement channel → system → first usable."""
+    """Explicit channel → main chat (general) → system → first usable.
+
+    The daily board belongs in the main chat, not whichever channel happens to be
+    first in the list. An explicit ``!dailyping 12:00 #channel`` always wins.
+    """
     candidates = []
     try:
         if int(cfg.get("channel") or 0):
             candidates.append(guild.get_channel(int(cfg["channel"])))
     except (TypeError, ValueError):
         pass
+    for channel in candidates:
+        if channel is not None and hasattr(channel, "send"):
+            return channel
+
+    text_channels = list(getattr(guild, "text_channels", []) or [])
+    me = getattr(guild, "me", None)
+
+    def _usable(channel) -> bool:
+        if channel is None or not hasattr(channel, "send"):
+            return False
+        try:
+            return me is None or channel.permissions_for(me).send_messages
+        except Exception:
+            return True
+
+    for channel in text_channels:
+        if _is_main_chat(channel) and _usable(channel):
+            return channel
+
     try:
         yt = (SETTINGS.get("yt_channel") or {}).get(str(guild.id))
         if yt:
@@ -6760,13 +6800,9 @@ def _board_channel(guild: discord.Guild, cfg: dict):
     for channel in candidates:
         if channel is not None and hasattr(channel, "send"):
             return channel
-    me = getattr(guild, "me", None)
-    for channel in getattr(guild, "text_channels", []) or []:
-        try:
-            if me is None or channel.permissions_for(me).send_messages:
-                return channel
-        except Exception:
-            continue
+    for channel in text_channels:
+        if _usable(channel):
+            return channel
     return None
 
 

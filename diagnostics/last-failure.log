@@ -639,3 +639,45 @@ Traceback (most recent call last):
     raise DiscordServerError(response, data)
 discord.errors.DiscordServerError: 503 Service Unavailable (error code: 0): upstream connect error or disconnect/reset before headers. reset reason: connection timeout
 
+=== 2026-12-23T14:52:21.935Z ===
+reason:  bot exited non-zero
+exit:    code=1 signal=null
+timing:  45.0 min into slice, 180.9 min into job
+run:     51323168209 (https://github.com/memeohok-art/SynergyBot1/actions/runs/51323168209)
+sha:     3faf95f69c0d6dfc099cace87fe7de89c3579800
+--- last bot output ---
+✅ applications commands loaded (apply / apps / accept / decline)
+Saved to /home/runner/work/SynergyBot1/SynergyBot1/botdata.json
+Traceback (most recent call last):
+  File "/home/runner/work/SynergyBot1/SynergyBot1/bot.py", line 7564, in <module>
+    main()
+  File "/home/runner/work/SynergyBot1/SynergyBot1/bot.py", line 7556, in main
+    bot.run(TOKEN, log_handler=None)
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/client.py", line 933, in run
+    asyncio.run(runner())
+  File "/usr/lib/python3.12/asyncio/runners.py", line 194, in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^
+  File "/usr/lib/python3.12/asyncio/base_events.py", line 687, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/client.py", line 922, in runner
+    await self.start(token, reconnect=reconnect)
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/client.py", line 850, in start
+    await self.login(token)
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/client.py", line 681, in login
+    self._application = await self.application_info()
+      ^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/client.py", line 2644, in application_info
+    data = await self.http.application_info()
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^
+  File "/home/runner/work/SynergyBot1/SynergyBot1/.venv/lib/python3.12/site-packages/discord/http.py", line 776, in request
+    raise DiscordServerError(response, data)
+discord.errors.DiscordServerError: 503 Service Unavailable (error code: 0): upstream connect error or disconnect/reset before headers. reset reason: connection timeout
+

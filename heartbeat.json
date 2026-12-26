@@ -1,15 +1,15 @@
 {
-  "updated_at": "2026-12-26T00:44:30.272Z",
-  "updated_epoch": 1798245870,
-  "state": "running",
-  "alive": true,
-  "pid": 3853,
-  "bot_uptime_s": 2391,
-  "slices_completed": 2,
+  "updated_at": "2026-12-26T00:49:39.256Z",
+  "updated_epoch": 1798246179,
+  "state": "restarting",
+  "alive": false,
+  "pid": null,
+  "bot_uptime_s": 0,
+  "slices_completed": 3,
   "restarts": 0,
   "quick_failures": 0,
   "last_bot_start": "2026-12-26T00:04:39.210Z",
-  "last_bot_exit": "2026-12-26T00:04:34.671Z",
+  "last_bot_exit": "2026-12-26T00:49:39.215Z",
   "last_exit": {
     "code": 0,
     "signal": null
@@ -17,7 +17,7 @@
   "job": {
     "started_at": "2026-12-25T22:34:28.936Z",
     "ends_at": "2026-12-26T04:26:28.936Z",
-    "elapsed_min": 130,
+    "elapsed_min": 135.2,
     "run_url": "https://github.com/memeohok-art/SynergyBot1/actions/runs/51850009511",
     "sha": "9f373eb"
   },

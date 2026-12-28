@@ -1,25 +1,25 @@
 {
-  "updated_at": "2026-12-28T13:55:49.230Z",
-  "updated_epoch": 1798466149,
+  "updated_at": "2026-12-28T19:01:07.501Z",
+  "updated_epoch": 1798484467,
   "state": "running",
   "alive": true,
-  "pid": 4802,
-  "bot_uptime_s": 2076,
-  "slices_completed": 5,
+  "pid": 2171,
+  "bot_uptime_s": 600,
+  "slices_completed": 0,
   "restarts": 0,
   "quick_failures": 0,
-  "last_bot_start": "2026-12-28T13:21:12.883Z",
-  "last_bot_exit": "2026-12-28T13:21:07.700Z",
+  "last_bot_start": "2026-12-28T18:51:07.427Z",
+  "last_bot_exit": null,
   "last_exit": {
-    "code": 0,
+    "code": null,
     "signal": null
   },
   "job": {
-    "started_at": "2026-12-28T09:35:48.334Z",
-    "ends_at": "2026-12-28T15:27:48.334Z",
-    "elapsed_min": 260,
-    "run_url": "https://github.com/memeohok-art/SynergyBot1/actions/runs/52251827808",
-    "sha": "0a99404"
+    "started_at": "2026-12-28T18:51:06.351Z",
+    "ends_at": "2026-12-29T00:43:06.351Z",
+    "elapsed_min": 10,
+    "run_url": "https://github.com/memeohok-art/SynergyBot1/actions/runs/52362158224",
+    "sha": "3031fdd"
   },
   "note": "state=running and updated_at moving = bot is up; stale updated_at = job ended or died"
 }
